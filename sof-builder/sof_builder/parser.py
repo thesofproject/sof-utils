@@ -2,6 +2,8 @@
 """Recursive parser and graph builder for ALSA Topology2 (.conf) and CMake targets."""
 
 from __future__ import annotations
+import ast
+import operator
 import os
 import re
 from pathlib import Path
@@ -1033,6 +1035,23 @@ class Topology2Workspace:
         for pname in list(self.pipeline_classes.keys()):
             resolve_one(pname)
 
+    def _expand_ast_children_inline(
+        self,
+        children: List[AstStmt],
+        defines: Dict[str, str],
+    ) -> List[AstStmt]:
+        """Recursively expand IncludeByKey.* blocks inside compound AST bodies (e.g., input_audio_format)."""
+        expanded: List[AstStmt] = []
+        for ch in children:
+            if ch.stmt_type == "block" and ch.key.startswith("IncludeByKey."):
+                _vn, _vv, matched, _skipped = self._match_include_by_key(ch, defines)
+                for _pat, mch in matched:
+                    if mch.stmt_type == "block":
+                        expanded.extend(self._expand_ast_children_inline(mch.children, defines))
+            else:
+                expanded.append(ch)
+        return expanded
+
     def _ast_to_config_node(
         self,
         stmt: AstStmt,
@@ -1056,7 +1075,8 @@ class Topology2Workspace:
             category_info=stmt.stmt_type,
             origin=origin,
         )
-        for idx, ch in enumerate(stmt.children):
+        flat_children = self._expand_ast_children_inline(stmt.children, defs)
+        for idx, ch in enumerate(flat_children):
             if ch.stmt_type == "block" and ch.key == "{}":
                 elem = self._ast_to_config_node(ch, defs, origin=origin)
                 elem.key = f"[{idx}]"
@@ -1064,6 +1084,36 @@ class Topology2Workspace:
             else:
                 node.children.append(self._ast_to_config_node(ch, defs, origin=origin))
         return node
+
+    @staticmethod
+    def _eval_int_arith(expr: str) -> Optional[int]:
+        """Safely evaluate integer arithmetic expressions from alsaconf $[ ... ] syntax."""
+        ops = {
+            ast.Add: operator.add,
+            ast.Sub: operator.sub,
+            ast.Mult: operator.mul,
+            ast.Div: operator.floordiv,
+            ast.FloorDiv: operator.floordiv,
+            ast.Mod: operator.mod,
+        }
+        uops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+        def eval_node(n: ast.AST) -> int:
+            if isinstance(n, ast.Expression):
+                return eval_node(n.body)
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+                return int(n.value)
+            if isinstance(n, ast.BinOp) and type(n.op) in ops:
+                return int(ops[type(n.op)](eval_node(n.left), eval_node(n.right)))
+            if isinstance(n, ast.UnaryOp) and type(n.op) in uops:
+                return int(uops[type(n.op)](eval_node(n.operand)))
+            raise ValueError("Unsupported arithmetic node")
+
+        try:
+            tree = ast.parse(expr.strip(), mode="eval")
+            return eval_node(tree)
+        except Exception:
+            return None
 
     def _substitute_vars(self, text: str, defines: Dict[str, str]) -> str:
         if "$" not in text:
@@ -1077,7 +1127,13 @@ class Topology2Workspace:
                 return str(self.global_defines[vname])
             return m.group(0)
 
-        return re.sub(r"\$([A-Za-z0-9_]+)", repl, text)
+        substituted = re.sub(r"\$([A-Za-z0-9_]+)", repl, text)
+        if "$[" in substituted:
+            def arith_repl(m: re.Match) -> str:
+                val = self._eval_int_arith(m.group(1))
+                return str(val) if val is not None else m.group(0)
+            substituted = re.sub(r"\$\[([^\[\]]+)\]", arith_repl, substituted)
+        return substituted
 
     def _parse_cmake_targets(self) -> Dict[str, List[CMakeTargetVariant]]:
         """Parse production/tplg-targets-*.cmake and development/tplg-targets*.cmake."""
@@ -1495,26 +1551,70 @@ class Topology2Workspace:
         raw_routes: List[Tuple[Dict[str, str], Optional[int]]] = []
         top_widgets: List[Tuple[str, str, List[AstStmt]]] = []
 
-        # Process top-level Object.Pipeline, Object.Dai, Object.PCM, Object.Widget, Object.Base.route
+        # Temporarily apply inline Class.* definitions from expanded_stmts so file-local
+        # pipeline/widget classes (e.g., Class.Pipeline."custom-capture") override global scans.
+        saved_pipelines = dict(self.pipeline_classes)
+        saved_modules = dict(self.processing_modules)
+        saved_bases = dict(self.base_classes)
+        inline_pipelines: List[str] = []
         for st in expanded_stmts:
-            if not st.key.startswith("Object."):
-                continue
-            parts = split_dotted_key(st.key)
-            if len(parts) < 2:
-                continue
-            obj_cat = parts[1]
+            if st.stmt_type == "block" and st.key.startswith("Class."):
+                cparts = split_dotted_key(st.key)
+                if len(cparts) >= 3:
+                    cat, cname = cparts[1], cparts[2]
+                    cdef = self._build_class_def(cat, cname, st, conf_path, rel_path)
+                    if cat == "Pipeline":
+                        self.pipeline_classes[cname] = cdef
+                        inline_pipelines.append(cname)
+                    elif cat == "Widget":
+                        self.processing_modules[cname] = cdef
+                    else:
+                        self.base_classes[f"{cat}.{cname}"] = cdef
+        if inline_pipelines:
+            self._resolve_pipeline_inheritance()
 
-            if obj_cat == "Pipeline":
-                self._process_topology_pipeline_stmt(st, parts, vm, defines, raw_routes, conf_path)
-            elif obj_cat == "Widget":
-                self._collect_topology_widget_stmt(st, parts, top_widgets)
-            elif obj_cat == "Base":
-                self._collect_topology_route_stmt(st, parts, defines, raw_routes)
-            elif obj_cat == "Dai":
-                self._process_topology_dai_stmt(st, parts, vm, defines, conf_path)
-            elif obj_cat == "PCM":
-                self._process_topology_pcm_stmt(st, parts, vm, defines, conf_path)
+        try:
+            # Process top-level Object.Pipeline, Object.Dai, Object.PCM, Object.Widget, Object.Base.route
+            for st in expanded_stmts:
+                if not st.key.startswith("Object."):
+                    continue
+                parts = split_dotted_key(st.key)
+                if len(parts) < 2:
+                    continue
+                obj_cat = parts[1]
 
+                if obj_cat == "Pipeline":
+                    self._process_topology_pipeline_stmt(st, parts, vm, defines, raw_routes, conf_path)
+                elif obj_cat == "Widget":
+                    self._collect_topology_widget_stmt(st, parts, top_widgets)
+                elif obj_cat == "Base":
+                    self._collect_topology_route_stmt(st, parts, defines, raw_routes)
+                elif obj_cat == "Dai":
+                    self._process_topology_dai_stmt(st, parts, vm, defines, conf_path)
+                elif obj_cat == "PCM":
+                    self._process_topology_pcm_stmt(st, parts, vm, defines, conf_path)
+
+            self._finalize_topology_widgets_and_routes(
+                vm, top_widgets, raw_routes, defines, search_dirs, conf_path, rel_path
+            )
+            self._analyze_unconnected_pipelines(vm, conf_path, defines, search_dirs, skipped_branches)
+            self.attach_host_copier_io_nodes(vm)
+            return vm
+        finally:
+            self.pipeline_classes = saved_pipelines
+            self.processing_modules = saved_modules
+            self.base_classes = saved_bases
+
+    def _finalize_topology_widgets_and_routes(
+        self,
+        vm: GraphViewModel,
+        top_widgets: List[Tuple[str, str, List[AstStmt]]],
+        raw_routes: List[Tuple[Dict[str, str], Optional[int]]],
+        defines: Dict[str, str],
+        search_dirs: List[str],
+        conf_path: str,
+        rel_path: str,
+    ) -> None:
         # First pass over top-level Object.Widget: create/update PipelineContainers from Object.Widget.pipeline
         custom_pipe_ids: Set[int] = set()
         nested_pipe_widgets: List[Tuple[str, str, List[AstStmt]]] = []
@@ -1650,10 +1750,6 @@ class Topology2Workspace:
                     )
                 )
 
-        self._analyze_unconnected_pipelines(vm, conf_path, defines, search_dirs, skipped_branches)
-        self.attach_host_copier_io_nodes(vm)
-        return vm
-
     def _evaluate_topology_file(
         self,
         fpath: str,
@@ -1725,21 +1821,13 @@ class Topology2Workspace:
                         else:
                             defines.setdefault(ch.key, self._substitute_vars(str(ch.value), defines))
             elif st.stmt_type == "block" and st.key.startswith("IncludeByKey."):
-                parts = split_dotted_key(st.key)
-                var_name = parts[1] if len(parts) > 1 else ""
-                var_val = str(defines.get(var_name, ""))
-                matched_ch: Optional[AstStmt] = None
-                matched_pattern: str = ""
-                for ch in st.children:
-                    pattern = strip_quotes(ch.key)
-                    if matched_ch is None and self._key_matches(pattern, var_val):
-                        matched_ch = ch
-                        matched_pattern = pattern
-                    elif skipped_branches is not None:
+                var_name, var_val, matched, skipped = self._match_include_by_key(st, defines)
+                if skipped_branches is not None:
+                    for pattern, ch in skipped:
                         skipped_branches.append((var_name, var_val, pattern, ch, current_file))
-                if matched_ch is not None:
-                    if matched_ch.stmt_type == "kv" and matched_ch.value:
-                        inc_file = self._substitute_vars(str(matched_ch.value), defines)
+                for pattern, ch in matched:
+                    if ch.stmt_type == "kv" and ch.value:
+                        inc_file = self._substitute_vars(str(ch.value), defines)
                         inc_path = self.resolve_include(inc_file, search_dirs, current_file)
                         if inc_path:
                             cond = f'{var_name} = "{var_val}" → {inc_file}'
@@ -1754,11 +1842,11 @@ class Topology2Workspace:
                                     skipped_branches=skipped_branches,
                                 )
                             )
-                    elif matched_ch.stmt_type == "block":
-                        cond = f'{var_name} = "{var_val}" (matches "{matched_pattern}")'
+                    elif ch.stmt_type == "block":
+                        cond = f'{var_name} = "{var_val}" (matches "{pattern}")'
                         out.extend(
                             self._evaluate_stmt_list(
-                                matched_ch.children,
+                                ch.children,
                                 defines,
                                 search_dirs,
                                 current_file,
@@ -1776,6 +1864,46 @@ class Topology2Workspace:
     @staticmethod
     def _is_target_override(key: str, defines: Dict[str, str], cli_keys: Set[str]) -> bool:
         return key in cli_keys and defines.get(key, "") not in ("", "none")
+
+    def _match_include_by_key(
+        self,
+        st: AstStmt,
+        defines: Dict[str, str],
+    ) -> Tuple[str, str, List[Tuple[str, AstStmt]], List[Tuple[str, AstStmt]]]:
+        """Evaluate both 2-part (IncludeByKey.VAR { pat {...} }) and 3-part (IncludeByKey.VAR.\"pat\" {...}) forms."""
+        parts = split_dotted_key(st.key)
+        var_name = parts[1] if len(parts) > 1 else ""
+        var_val = self._substitute_vars(str(defines.get(var_name, "")), defines)
+        matched: List[Tuple[str, AstStmt]] = []
+        skipped: List[Tuple[str, AstStmt]] = []
+
+        if len(parts) >= 3:
+            pattern = strip_quotes(parts[2])
+            synth = AstStmt("block", key=pattern, children=st.children, source_file=st.source_file)
+            if self._key_matches(pattern, var_val):
+                matched.append((pattern, synth))
+            else:
+                skipped.append((pattern, synth))
+            return var_name, var_val, matched, skipped
+
+        for ch in st.children:
+            pattern = strip_quotes(ch.key)
+            if self._key_matches(pattern, var_val):
+                matched.append((pattern, ch))
+            else:
+                skipped.append((pattern, ch))
+        return var_name, var_val, matched, skipped
+
+    @staticmethod
+    def _has_topology_objects(stmts: List[AstStmt]) -> bool:
+        """Return True when statements instantiate topology Objects (Pipeline/Dai/PCM/Base/Widget) vs pure Class defs."""
+        for st in stmts:
+            if st.key.startswith("Object."):
+                return True
+            if st.stmt_type == "block" and (st.key == "{}" or st.key.startswith("IncludeByKey.")):
+                if Topology2Workspace._has_topology_objects(st.children):
+                    return True
+        return False
 
     @staticmethod
     def _key_matches(pattern: str, val: str) -> bool:
@@ -1948,19 +2076,15 @@ class Topology2Workspace:
         out: List[AstStmt] = []
         for st in stmts:
             if st.stmt_type == "block" and st.key.startswith("IncludeByKey."):
-                parts = split_dotted_key(st.key)
-                var_name = parts[1] if len(parts) > 1 else ""
-                var_val = str(defines.get(var_name, ""))
-                for ch in st.children:
-                    if self._key_matches(strip_quotes(ch.key), var_val):
-                        if ch.stmt_type == "kv" and ch.value:
-                            inc_file = self._substitute_vars(str(ch.value), defines)
-                            inc_path = self.resolve_include(inc_file, search_dirs, current_file)
-                            if inc_path:
-                                out.extend(self._expand_inner_include_by_key(self.get_ast(inc_path), defines, search_dirs, inc_path))
-                        elif ch.stmt_type == "block":
-                            out.extend(self._expand_inner_include_by_key(ch.children, defines, search_dirs, current_file))
-                        break
+                _vn, _vv, matched, _skipped = self._match_include_by_key(st, defines)
+                for _pat, ch in matched:
+                    if ch.stmt_type == "kv" and ch.value:
+                        inc_file = self._substitute_vars(str(ch.value), defines)
+                        inc_path = self.resolve_include(inc_file, search_dirs, current_file)
+                        if inc_path:
+                            out.extend(self._expand_inner_include_by_key(self.get_ast(inc_path), defines, search_dirs, inc_path))
+                    elif ch.stmt_type == "block":
+                        out.extend(self._expand_inner_include_by_key(ch.children, defines, search_dirs, current_file))
             elif st.stmt_type == "include":
                 inc_path = self.resolve_include(st.key, search_dirs, current_file)
                 if inc_path:
@@ -2309,20 +2433,16 @@ class Topology2Workspace:
                 val = self._substitute_vars(str(st.value), defines)
                 cfg.set_scalar(st.key, val, origin="instance")
             elif st.stmt_type == "block" and st.key.startswith("IncludeByKey."):
-                parts = split_dotted_key(st.key)
-                var_name = parts[1] if len(parts) > 1 else ""
-                var_val = str(defines.get(var_name, ""))
-                for ch in st.children:
-                    if self._key_matches(strip_quotes(ch.key), var_val):
-                        if ch.stmt_type == "kv" and ch.value:
-                            inc_str = self._substitute_vars(str(ch.value), defines)
-                            cfg.set_scalar("included_param_file", inc_str, origin="instance")
-                            inc_path = self.resolve_include(inc_str, search_dirs)
-                            if inc_path:
-                                self._apply_override_stmts_to_config(cfg, self.get_ast(inc_path), defines)
-                        elif ch.stmt_type == "block":
-                            self._apply_override_stmts_to_config(cfg, ch.children, defines)
-                        break
+                _vn, _vv, matched, _skipped = self._match_include_by_key(st, defines)
+                for _pat, ch in matched:
+                    if ch.stmt_type == "kv" and ch.value:
+                        inc_str = self._substitute_vars(str(ch.value), defines)
+                        cfg.set_scalar("included_param_file", inc_str, origin="instance")
+                        inc_path = self.resolve_include(inc_str, search_dirs)
+                        if inc_path:
+                            self._apply_override_stmts_to_config(cfg, self.get_ast(inc_path), defines)
+                    elif ch.stmt_type == "block":
+                        self._apply_override_stmts_to_config(cfg, ch.children, defines)
             elif st.stmt_type == "include":
                 inc_path = self.resolve_include(st.key, search_dirs)
                 if inc_path:
@@ -3793,6 +3913,13 @@ class Topology2Workspace:
     def build_graph_for_arbitrary_conf_file(self, conf_path: str) -> GraphViewModel:
         """Open any .conf file and build the appropriate GraphViewModel."""
         abs_path = os.path.abspath(conf_path)
+        for entry in self.machine_topologies:
+            if os.path.abspath(entry.conf_path) == abs_path:
+                variant = entry.variants[0] if entry.variants else None
+                return self.build_graph_for_topology(abs_path, variant)
+        stmts = self.get_ast(abs_path)
+        if self._has_topology_objects(stmts):
+            return self.build_graph_for_topology(abs_path, None)
         for mname, mdef in self.processing_modules.items():
             if os.path.abspath(mdef.source_file) == abs_path:
                 return self.build_graph_for_module(mname)
@@ -3802,10 +3929,6 @@ class Topology2Workspace:
         for bkey, bdef in self.base_classes.items():
             if os.path.abspath(bdef.source_file) == abs_path:
                 return self.build_graph_for_base_class(bkey)
-        for entry in self.machine_topologies:
-            if os.path.abspath(entry.conf_path) == abs_path:
-                variant = entry.variants[0] if entry.variants else None
-                return self.build_graph_for_topology(abs_path, variant)
         return self.build_graph_for_topology(abs_path, None)
 
     def build_graph_from_conf_text(
@@ -3824,36 +3947,39 @@ class Topology2Workspace:
         )
         stmts = parse_conf_text(text, source_file=eval_file)
         rel_path = os.path.relpath(eval_file, self.root_dir) if source_file else "(Edited Buffer)"
+        has_topo = self._has_topology_objects(stmts)
 
-        # Check if the buffer defines a Class.<Category>.<Name>
-        for stmt in stmts:
-            if stmt.stmt_type == "block" and stmt.key.startswith("Class."):
-                parts = split_dotted_key(stmt.key)
-                if len(parts) >= 3:
-                    cat = parts[1]
-                    cname = parts[2]
-                    cdef = self._build_class_def(cat, cname, stmt, eval_file, rel_path)
-                    self.all_classes[f"{cat}.{cname}"] = cdef
-                    if cat == "Widget":
-                        self.processing_modules[cname] = cdef
-                        vm = self.build_graph_for_module(cname)
+        # Register Class.<Category>.<Name> blocks; only short-circuit to a single-class view
+        # when the buffer does not also instantiate topology Objects (e.g., platform feature files).
+        if not has_topo:
+            for stmt in stmts:
+                if stmt.stmt_type == "block" and stmt.key.startswith("Class."):
+                    parts = split_dotted_key(stmt.key)
+                    if len(parts) >= 3:
+                        cat = parts[1]
+                        cname = parts[2]
+                        cdef = self._build_class_def(cat, cname, stmt, eval_file, rel_path)
+                        self.all_classes[f"{cat}.{cname}"] = cdef
+                        if cat == "Widget":
+                            self.processing_modules[cname] = cdef
+                            vm = self.build_graph_for_module(cname)
+                            vm.source_file = source_file
+                            vm.dirty = True
+                            return vm
+                        if cat == "Pipeline":
+                            self.pipeline_classes[cname] = cdef
+                            self._resolve_pipeline_inheritance()
+                            vm = self.build_graph_for_pipeline(cname)
+                            vm.source_file = source_file
+                            vm.dirty = True
+                            return vm
+                        self.base_classes[f"{cat}.{cname}"] = cdef
+                        vm = self.build_graph_for_base_class(f"{cat}.{cname}")
                         vm.source_file = source_file
                         vm.dirty = True
                         return vm
-                    if cat == "Pipeline":
-                        self.pipeline_classes[cname] = cdef
-                        self._resolve_pipeline_inheritance()
-                        vm = self.build_graph_for_pipeline(cname)
-                        vm.source_file = source_file
-                        vm.dirty = True
-                        return vm
-                    self.base_classes[f"{cat}.{cname}"] = cdef
-                    vm = self.build_graph_for_base_class(f"{cat}.{cname}")
-                    vm.source_file = source_file
-                    vm.dirty = True
-                    return vm
 
-        # Otherwise evaluate as a multi-pipeline Function Topology or Monolithic Machine Topology
+        # Evaluate as a multi-pipeline Function Topology or Monolithic Machine Topology
         self._ast_cache[eval_file] = stmts
         vm = self.build_graph_for_topology(eval_file, target_variant)
         vm.source_file = source_file

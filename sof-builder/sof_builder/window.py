@@ -179,6 +179,8 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         default_dir = self._discover_default_topology2_dir(initial_dir)
         if default_dir and os.path.isdir(default_dir):
             self.load_topology2_directory(default_dir)
+        if initial_dir and os.path.isfile(os.path.abspath(initial_dir)):
+            self.open_conf_file_in_tab(os.path.abspath(initial_dir))
 
     def _discover_default_topology2_dir(self, initial_dir: Optional[str] = None) -> str:
         """Locate a valid topology2 workspace directory via west, env vars, or sibling checkouts."""

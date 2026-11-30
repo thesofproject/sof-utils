@@ -618,6 +618,16 @@ def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "
         abs_init = os.path.abspath(initial_dir)
         if os.path.isdir(abs_init):
             return abs_init
+        if os.path.isfile(abs_init):
+            cur = os.path.dirname(abs_init)
+            for _ in range(6):
+                if os.path.isdir(os.path.join(cur, "include")) or os.path.basename(cur) == "topology2":
+                    return cur
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+            return os.path.dirname(abs_init)
 
     candidates: List[str] = []
     env_tplg2 = os.environ.get("SOF_TOPOLOGY2_DIR", "").strip()
