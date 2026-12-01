@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import datetime
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -442,6 +443,8 @@ class GraphViewModel:
     dirty: bool = False
     graph_structure_modified: bool = False
     target_variant: Optional[CMakeTargetVariant] = None
+    source_tplg: str = ""
+    binary_match_summary: str = ""
 
     def clone(self) -> "GraphViewModel":
         return GraphViewModel(
@@ -457,6 +460,8 @@ class GraphViewModel:
             dirty=self.dirty,
             graph_structure_modified=self.graph_structure_modified,
             target_variant=self.target_variant,
+            source_tplg=self.source_tplg,
+            binary_match_summary=self.binary_match_summary,
         )
 
 
@@ -578,8 +583,8 @@ def resolve_sof_and_workspace_roots(topology2_root: str = "") -> Tuple[str, str]
             break
 
     query_cwd = topology2_root if (topology2_root and os.path.isdir(topology2_root)) else sof_utils_root
-    if not sof_root:
-        sof_root = west_project_path("sof", cwd=query_cwd) or west_project_path("sof", cwd=sof_utils_root)
+    if not sof_root and topology2_root:
+        sof_root = west_project_path("sof", cwd=query_cwd)
 
     workspace_root = west_topdir(cwd=query_cwd) or west_topdir(cwd=sof_utils_root)
 
@@ -599,6 +604,9 @@ def resolve_sof_and_workspace_roots(topology2_root: str = "") -> Tuple[str, str]
                 workspace_root = tplg_repo_parent
 
     if not sof_root:
+        sof_root = west_project_path("sof", cwd=sof_utils_root)
+
+    if not sof_root:
         sib_sof = os.path.abspath(os.path.join(sof_utils_root, "..", "sof"))
         if os.path.isdir(os.path.join(sib_sof, "src")):
             sof_root = sib_sof
@@ -612,24 +620,56 @@ def resolve_sof_and_workspace_roots(topology2_root: str = "") -> Tuple[str, str]
     return (sof_root, workspace_root)
 
 
-def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "") -> str:
-    """Locate a topology2 directory across CLI arg, env vars, west workspace, and sibling repos."""
-    if initial_dir:
-        abs_init = os.path.abspath(initial_dir)
-        if os.path.isdir(abs_init):
-            return abs_init
-        if os.path.isfile(abs_init):
-            cur = os.path.dirname(abs_init)
-            for _ in range(6):
-                if os.path.isdir(os.path.join(cur, "include")) or os.path.basename(cur) == "topology2":
-                    return cur
-                parent = os.path.dirname(cur)
-                if parent == cur:
-                    break
-                cur = parent
-            return os.path.dirname(abs_init)
+_ABI_MACRO_RE = re.compile(r"^\s*#\s*define\s+(SOF_ABI_(?:MAJOR|MINOR|PATCH))\s+(\d+)", re.MULTILINE)
 
+
+def parse_abi_header_text(text: str) -> Optional[Tuple[int, int, int]]:
+    """Parse (SOF_ABI_MAJOR, SOF_ABI_MINOR, SOF_ABI_PATCH) from kernel/abi.h text."""
+    vals: Dict[str, int] = {}
+    for m in _ABI_MACRO_RE.finditer(text or ""):
+        vals[m.group(1)] = int(m.group(2))
+    if "SOF_ABI_MAJOR" in vals and "SOF_ABI_MINOR" in vals and "SOF_ABI_PATCH" in vals:
+        return (vals["SOF_ABI_MAJOR"], vals["SOF_ABI_MINOR"], vals["SOF_ABI_PATCH"])
+    return None
+
+
+def read_workspace_sof_abi(topology2_root: str) -> Optional[Tuple[int, int, int]]:
+    """Read (major, minor, patch) SOF ABI version for a topology2 directory."""
+    if not topology2_root:
+        return None
+    norm = os.path.abspath(topology2_root)
+    legacy_sof = os.path.abspath(os.path.join(norm, "..", "..", ".."))
+    tplg_repo_root = os.path.abspath(os.path.join(norm, ".."))
+    sof_root, _ = resolve_sof_and_workspace_roots(norm)
+    candidates = [
+        os.path.join(tplg_repo_root, "include", "kernel", "abi.h"),
+        os.path.join(legacy_sof, "src", "include", "kernel", "abi.h"),
+        os.path.join(norm, "include", "kernel", "abi.h"),
+        os.path.join(norm, "abi.h"),
+    ]
+    if sof_root:
+        candidates.extend([
+            os.path.join(sof_root, "src", "include", "kernel", "abi.h"),
+            os.path.join(sof_root, "include", "kernel", "abi.h"),
+        ])
+    for cpath in candidates:
+        if cpath and os.path.isfile(cpath):
+            try:
+                with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
+                    parsed = parse_abi_header_text(fh.read())
+                if parsed is not None:
+                    return parsed
+            except Exception:
+                pass
+    return None
+
+
+def discover_all_topology2_dirs(preferred_dir: str = "") -> List[str]:
+    """Return unique existing topology2 source directories ordered by discovery priority."""
     candidates: List[str] = []
+    if preferred_dir:
+        candidates.append(os.path.abspath(preferred_dir))
+
     env_tplg2 = os.environ.get("SOF_TOPOLOGY2_DIR", "").strip()
     if env_tplg2:
         candidates.append(os.path.abspath(env_tplg2))
@@ -639,8 +679,6 @@ def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "
     env_sof = os.environ.get("SOF_ROOT", "").strip()
     if env_sof:
         candidates.append(os.path.abspath(os.path.join(env_sof, "tools", "topology", "topology2")))
-    if saved_dir:
-        candidates.append(saved_dir)
 
     sof_utils_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     for cwd_probe in (os.getcwd(), sof_utils_root):
@@ -651,7 +689,6 @@ def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "
         if west_sof:
             candidates.append(os.path.join(west_sof, "tools", "topology", "topology2"))
 
-    # Check current working directory and ancestors
     cur = os.path.abspath(os.getcwd())
     for _ in range(5):
         candidates.append(os.path.join(cur, "topology2"))
@@ -663,16 +700,60 @@ def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "
             break
         cur = parent
 
-    # Check sibling checkouts relative to sof-utils root
     pkg_root = os.path.abspath(os.path.join(sof_utils_root, ".."))
     for sib in ("sof-topologies", "sof-topology"):
         candidates.append(os.path.join(pkg_root, sib, "topology2"))
     candidates.append(os.path.join(pkg_root, "sof", "tools", "topology", "topology2"))
 
+    # Bounded 1-level sibling checkout scan in pkg_root to discover versioned local checkouts
+    if os.path.isdir(pkg_root):
+        try:
+            for name in sorted(os.listdir(pkg_root)):
+                sub = os.path.join(pkg_root, name)
+                if not os.path.isdir(sub):
+                    continue
+                for rel in ("topology2", os.path.join("tools", "topology", "topology2")):
+                    cand = os.path.join(sub, rel)
+                    if os.path.isdir(os.path.join(cand, "include")):
+                        candidates.append(cand)
+        except Exception:
+            pass
+
+    out: List[str] = []
+    seen: Set[str] = set()
+    for c in candidates:
+        if not c:
+            continue
+        ap = os.path.abspath(c)
+        if ap not in seen and os.path.isdir(ap) and os.path.isdir(os.path.join(ap, "include")):
+            seen.add(ap)
+            out.append(ap)
+    return out
+
+
+def discover_topology2_dir(initial_dir: Optional[str] = None, saved_dir: str = "") -> str:
+    """Locate a topology2 directory across CLI arg, env vars, west workspace, and sibling repos."""
+    if initial_dir:
+        abs_init = os.path.abspath(initial_dir)
+        if os.path.isdir(abs_init):
+            return abs_init
+        if os.path.isfile(abs_init) and not abs_init.lower().endswith(".tplg"):
+            cur = os.path.dirname(abs_init)
+            for _ in range(6):
+                if os.path.isdir(os.path.join(cur, "include")) and (
+                    os.path.basename(cur) == "topology2" or os.path.isdir(os.path.join(cur, "platform"))
+                ):
+                    return cur
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+
+    candidates: List[str] = []
+    if saved_dir:
+        candidates.append(saved_dir)
+    candidates.extend(discover_all_topology2_dirs())
     for cand in candidates:
         if cand and os.path.isdir(cand) and os.path.isdir(os.path.join(cand, "include")):
-            return cand
-    for cand in candidates:
-        if cand and os.path.isdir(cand):
             return cand
     return ""

@@ -73,6 +73,17 @@ from .testbench import (
     SchedulingTelemetryWidget,
 )
 from .text_editor import TopologyTextEditor
+from .tplg_binary import (
+    TplgBinaryVersionInfo,
+    TplgSourceMatchResult,
+    WorkspaceVersionMatch,
+    attach_binary_manifest_metadata,
+    build_graph_from_tplg,
+    extract_tplg_version_info,
+    identify_tplg_source,
+    resolve_workspace_for_binary,
+)
+from .tplg_ipc4 import TplgIpc4Parser
 
 
 @dataclass
@@ -89,6 +100,7 @@ class GraphTabPage:
     mode_switch_btn: Gtk.ToggleButton
     tab_box: Gtk.Box
     title_lbl: Gtk.Label
+    banner_box: Optional[Gtk.Box] = None
     is_untitled: bool = False
     text_needs_refresh_from_graph: bool = True
     stream_waveforms: Dict[str, Tuple[List[float], List[float]]] = field(default_factory=dict)
@@ -175,12 +187,34 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self._build_header_bar()
         self._build_main_3panel_layout()
 
-        # Load initial topology2 directory if valid
-        default_dir = self._discover_default_topology2_dir(initial_dir)
-        if default_dir and os.path.isdir(default_dir):
-            self.load_topology2_directory(default_dir)
-        if initial_dir and os.path.isfile(os.path.abspath(initial_dir)):
-            self.open_conf_file_in_tab(os.path.abspath(initial_dir))
+        # Load initial topology2 directory if valid (for .tplg files, resolve binary ABI workspace first)
+        abs_init = (
+            os.path.abspath(initial_dir)
+            if (initial_dir and os.path.isfile(os.path.abspath(initial_dir)))
+            else ""
+        )
+        if abs_init and abs_init.lower().endswith(".tplg"):
+            try:
+                init_tplg = TplgIpc4Parser.parse_file(abs_init)
+                init_ver = extract_tplg_version_info(init_tplg)
+                ver_ws, _ver_match = resolve_workspace_for_binary(init_ver, None)
+                if ver_ws is not None and isinstance(ver_ws, Topology2Workspace):
+                    self.load_topology2_directory(
+                        ver_ws.root_dir, open_default_tab=False, preloaded_ws=ver_ws
+                    )
+            except Exception:
+                pass
+            if self.workspace is None:
+                default_dir = self._discover_default_topology2_dir(initial_dir)
+                if default_dir and os.path.isdir(default_dir):
+                    self.load_topology2_directory(default_dir, open_default_tab=False)
+            self.open_tplg_file_in_tab(abs_init)
+        else:
+            default_dir = self._discover_default_topology2_dir(initial_dir)
+            if default_dir and os.path.isdir(default_dir):
+                self.load_topology2_directory(default_dir, open_default_tab=not bool(abs_init))
+            if abs_init:
+                self.open_conf_file_in_tab(abs_init)
 
     def _discover_default_topology2_dir(self, initial_dir: Optional[str] = None) -> str:
         """Locate a valid topology2 workspace directory via west, env vars, or sibling checkouts."""
@@ -344,6 +378,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self._register_win_action("save", lambda: self.action_save())
         self._register_win_action("save_as", self.action_save_as)
         self._register_win_action("export_conf", lambda: self._on_export_conf_clicked(None))
+        self._register_win_action("export_tplg", self.action_export_tplg)
         self._register_win_action("export_pdf", self.action_export_pdf)
         self._register_win_action("close_tab", lambda: self.close_current_tab())
 
@@ -436,6 +471,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         file_save_sec.append("Save", "win.save")
         file_save_sec.append("Save As…", "win.save_as")
         file_save_sec.append("Export Compilable .conf", "win.export_conf")
+        file_save_sec.append("Compile & Export .tplg…", "win.export_tplg")
         file_save_sec.append("Export to PDF…", "win.export_pdf")
         file_menu.append_section(None, file_save_sec)
 
@@ -2080,12 +2116,21 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
     # Workspace Loading & Left Pane Selection Handling
     # -------------------------------------------------------------------------
 
-    def load_topology2_directory(self, path: str) -> None:
+    def load_topology2_directory(
+        self,
+        path: str,
+        open_default_tab: bool = True,
+        preloaded_ws: Optional[Topology2Workspace] = None,
+    ) -> None:
         abs_path = os.path.abspath(path)
         debug_log_action("LOAD-WORKSPACE", f"Load topology2 directory '{abs_path}'")
-        self.append_log(f"Scanning Topology2 directory: {abs_path} …")
-        ws = Topology2Workspace(abs_path)
-        ws.scan_all()
+        if preloaded_ws is not None and os.path.abspath(preloaded_ws.root_dir) == abs_path:
+            ws = preloaded_ws
+            self.append_log(f"Loaded Topology2 directory: {abs_path}")
+        else:
+            self.append_log(f"Scanning Topology2 directory: {abs_path} …")
+            ws = Topology2Workspace(abs_path)
+            ws.scan_all()
         self.workspace = ws
         self.compiler = TopologyCompiler(abs_path)
         self.compiler.target_platform = self.target_platform
@@ -2111,7 +2156,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self.status_lbl.set_text(summary)
         self.append_log(summary)
 
-        if not self._restore_saved_session_tabs():
+        if open_default_tab and not self._restore_saved_session_tabs():
             # Select default topology (`sof-hda-generic` if present, else first pipeline)
             hda = next((m for m in ws.machine_topologies if m.name == "sof-hda-generic"), None)
             if hda:
@@ -2141,6 +2186,10 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 tab: Optional[GraphTabPage] = None
                 if tab_key.startswith("source:"):
                     tab = self.open_source_in_tab(pane_kind or "file", primary_id or source_file, secondary_id)
+                elif tab_key.startswith("tplg:"):
+                    fpath = primary_id if (primary_id and os.path.isfile(primary_id)) else source_file
+                    if fpath and os.path.isfile(fpath):
+                        tab = self.open_tplg_file_in_tab(fpath, force_mode="binary")
                 elif tab_key.startswith("file:"):
                     fpath = primary_id if (primary_id and os.path.isfile(primary_id)) else source_file
                     if fpath and os.path.isfile(fpath):
@@ -2251,7 +2300,8 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         is_src = tab.tab_key.startswith("source:") or tab.mode_switch_btn.get_active()
         tab.title_lbl.set_text(self._format_tab_title(vm, tab.primary_id, is_source_mode=is_src))
         if vm is not None:
-            tip = f"{vm.title}\nFile: {vm.source_file or '(Unsaved)'}"
+            loc = vm.source_file or vm.source_tplg or "(Unsaved)"
+            tip = f"{vm.title}\nFile: {loc}"
             tab.tab_box.set_tooltip_text(tip)
 
     def _open_or_switch_graph_tab(
@@ -2291,12 +2341,26 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
 
         new_text_editor = TopologyTextEditor()
 
+        banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        banner_box.set_margin_top(4)
+        banner_box.set_margin_bottom(4)
+        banner_box.set_margin_start(8)
+        banner_box.set_margin_end(8)
+        banner_box.set_visible(False)
+
+        graph_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        graph_container.set_hexpand(True)
+        graph_container.set_vexpand(True)
+        new_canvas.set_vexpand(True)
+        graph_container.append(banner_box)
+        graph_container.append(new_canvas)
+
         view_stack = Gtk.Stack()
         view_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         view_stack.set_transition_duration(120)
         view_stack.set_hexpand(True)
         view_stack.set_vexpand(True)
-        view_stack.add_named(new_canvas, "graph")
+        view_stack.add_named(graph_container, "graph")
         view_stack.add_named(new_text_editor, "text")
         view_stack.set_visible_child_name("graph")
 
@@ -2329,11 +2393,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             view_stack=view_stack,
             tab_box=tab_box,
             title_lbl=title_lbl,
+            banner_box=banner_box,
             mode_switch_btn=mode_switch_btn,
             is_untitled=is_untitled,
             text_needs_refresh_from_graph=True,
         )
-        tab_box.set_tooltip_text(f"{vm.title}\nFile: {vm.source_file or '(Unsaved)'}")
+        tab_box.set_tooltip_text(f"{vm.title}\nFile: {vm.source_file or vm.source_tplg or '(Unsaved)'}")
         new_text_editor.on_text_committed = lambda txt, tp=tab_page: self._on_tab_text_committed(tp, txt)
         mode_switch_btn.connect("toggled", self._on_tab_mode_switch_toggled, tab_page)
         close_btn.connect("clicked", lambda _b, tp=tab_page: self._close_graph_tab(tp))
@@ -2837,22 +2902,31 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         return tab
 
     def action_open_file(self) -> None:
-        """Open a Gtk.FileDialog to open an existing .conf file in a new graph tab."""
+        """Open a Gtk.FileDialog to open an existing .conf or .tplg file in a new graph tab."""
         dialog = Gtk.FileDialog.new()
-        dialog.set_title("Open SOF Topology2 .conf File")
+        dialog.set_title("Open SOF Topology File (.conf / .tplg)")
         if self.workspace and os.path.isdir(self.workspace.root_dir):
             dialog.set_initial_folder(Gio.File.new_for_path(self.workspace.root_dir))
+        both_filter = Gtk.FileFilter()
+        both_filter.set_name("SOF Topologies (*.conf, *.tplg)")
+        both_filter.add_pattern("*.conf")
+        both_filter.add_pattern("*.tplg")
         conf_filter = Gtk.FileFilter()
         conf_filter.set_name("ALSA Topology2 Config (*.conf)")
         conf_filter.add_pattern("*.conf")
+        tplg_filter = Gtk.FileFilter()
+        tplg_filter.set_name("ALSA Topology Binary (*.tplg)")
+        tplg_filter.add_pattern("*.tplg")
         all_filter = Gtk.FileFilter()
         all_filter.set_name("All Files (*)")
         all_filter.add_pattern("*")
         filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(both_filter)
         filters.append(conf_filter)
+        filters.append(tplg_filter)
         filters.append(all_filter)
         dialog.set_filters(filters)
-        dialog.set_default_filter(conf_filter)
+        dialog.set_default_filter(both_filter)
         dialog.open(self, None, self._on_conf_file_selected)
 
     def _on_conf_file_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
@@ -2861,12 +2935,17 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             if gfile:
                 path = gfile.get_path()
                 if path:
-                    self.open_conf_file_in_tab(path)
+                    if path.lower().endswith(".tplg"):
+                        self.open_tplg_file_in_tab(path)
+                    else:
+                        self.open_conf_file_in_tab(path)
         except Exception:
             pass
 
     def open_conf_file_in_tab(self, path: str) -> Optional[GraphTabPage]:
-        """Parse and open an arbitrary .conf file into a new or existing graph tab."""
+        """Parse and open an arbitrary .conf (or .tplg) file into a new or existing graph tab."""
+        if str(path).lower().endswith(".tplg"):
+            return self.open_tplg_file_in_tab(path)
         ws = self._ensure_workspace()
         abs_path = os.path.abspath(path)
         if not os.path.isfile(abs_path):
@@ -2889,6 +2968,188 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             self.append_log(f"Error opening {abs_path}: {exc}")
             self.status_lbl.set_text(f"Error opening {os.path.basename(abs_path)}: {exc}")
             return None
+
+    def open_tplg_file_in_tab(
+        self,
+        path: str,
+        force_mode: str = "auto",
+    ) -> Optional[GraphTabPage]:
+        """Parse a compiled .tplg binary, resolve versioned .conf source, and open editable graph tab."""
+        abs_path = os.path.abspath(path)
+        if not os.path.isfile(abs_path):
+            self.status_lbl.set_text(f"Binary not found: {abs_path}")
+            return None
+        try:
+            tplg = TplgIpc4Parser.parse_file(abs_path)
+            bin_ver = extract_tplg_version_info(tplg)
+            bname = os.path.basename(abs_path)
+
+            cur_ws = self.workspace
+            versioned_ws, ver_match = resolve_workspace_for_binary(bin_ver, cur_ws)
+            if (
+                isinstance(versioned_ws, Topology2Workspace)
+                and ver_match.status in ("exact", "git_snapshot", "compatible")
+                and (
+                    cur_ws is None
+                    or os.path.abspath(versioned_ws.root_dir) != os.path.abspath(cur_ws.root_dir)
+                )
+            ):
+                self.load_topology2_directory(
+                    versioned_ws.root_dir, open_default_tab=False, preloaded_ws=versioned_ws
+                )
+                ws = versioned_ws
+            elif isinstance(versioned_ws, Topology2Workspace):
+                ws = versioned_ws
+            else:
+                ws = self._ensure_workspace()
+
+            match_res = identify_tplg_source(ws, abs_path, tplg)
+            if match_res is not None:
+                match_res.version_info = bin_ver
+                match_res.version_match = ver_match
+                vname = match_res.variant.output_name if match_res.variant else "-"
+                self.append_log(
+                    f"[TPLG] Parsed {bname} ({bin_ver.label}): {len(tplg.pipelines)} pipelines, "
+                    f"{len(tplg.widgets)} widgets, {len(tplg.routes)} routes, {len(tplg.pcms)} PCMs\n"
+                    f"  Version workspace: {ver_match.source_desc or '-'}\n"
+                    f"  Source match: {match_res.rel_path} [variant={vname}] "
+                    f"({match_res.diff.similarity_pct:.1f}%, {match_res.match_reason})\n"
+                    f"  Diff vs binary: {match_res.diff.summary}"
+                )
+            else:
+                self.append_log(
+                    f"[TPLG] Parsed {bname} ({bin_ver.label}): {len(tplg.pipelines)} pipelines, "
+                    f"{len(tplg.widgets)} widgets, {len(tplg.routes)} routes, {len(tplg.pcms)} PCMs\n"
+                    f"  Version status: {ver_match.source_desc or 'no matching source .conf found'} "
+                    f"— opening decompiled binary graph"
+                )
+
+            version_ok_for_source = ver_match.status not in ("ipc3_unsupported", "mismatch")
+            use_source = (
+                match_res is not None
+                and match_res.source_vm is not None
+                and (
+                    force_mode == "source"
+                    or (
+                        force_mode == "auto"
+                        and version_ok_for_source
+                        and (match_res.diff.is_exact or match_res.diff.similarity_pct >= 95.0)
+                    )
+                )
+            )
+
+            if use_source and match_res is not None and match_res.source_vm is not None:
+                vm = match_res.source_vm.clone()
+                vm.source_tplg = abs_path
+                vlabel = match_res.variant.output_name if match_res.variant else os.path.basename(match_res.conf_path)
+                ver_prefix = f"{bin_ver.label} • " if bin_ver.label else ""
+                vm.binary_match_summary = (
+                    f"{ver_prefix}Source match {match_res.diff.similarity_pct:.0f}% ({vlabel}): {match_res.diff.summary}"
+                )
+                attach_binary_manifest_metadata(vm, tplg, bin_ver, ver_match)
+                sec_id = match_res.variant.output_name if match_res.variant else None
+                tab = self._open_or_switch_graph_tab(
+                    tab_key=f"tplg:source:{abs_path}",
+                    pane_kind="topology",
+                    primary_id=match_res.conf_path,
+                    secondary_id=sec_id,
+                    vm=vm,
+                    is_untitled=False,
+                )
+                self._populate_tplg_banner(
+                    tab, abs_path, match_res, in_source_mode=True, bin_ver=bin_ver, ver_match=ver_match
+                )
+                self.status_lbl.set_text(
+                    f"Opened {bname} [{bin_ver.sof_abi_str or bin_ver.ipc_protocol or 'binary'}] "
+                    f"via {match_res.rel_path} ({match_res.diff.similarity_pct:.0f}%)"
+                )
+                return tab
+
+            vm = build_graph_from_tplg(ws, abs_path, tplg, match_res, version_match=ver_match)
+            tab = self._open_or_switch_graph_tab(
+                tab_key=f"tplg:bin:{abs_path}",
+                pane_kind="topology",
+                primary_id=abs_path,
+                secondary_id=None,
+                vm=vm,
+                is_untitled=False,
+            )
+            self._populate_tplg_banner(
+                tab, abs_path, match_res, in_source_mode=False, bin_ver=bin_ver, ver_match=ver_match
+            )
+            self.status_lbl.set_text(
+                f"Opened decompiled binary: {bname} [{bin_ver.sof_abi_str or bin_ver.ipc_protocol or '?'}] "
+                f"({len(vm.containers)} pipelines, {len(vm.nodes)} nodes)"
+            )
+            return tab
+        except Exception as exc:
+            self.append_log(f"Error opening binary {abs_path}: {exc}")
+            self.status_lbl.set_text(f"Error opening {os.path.basename(abs_path)}: {exc}")
+            return None
+
+    def _populate_tplg_banner(
+        self,
+        tab: GraphTabPage,
+        tplg_path: str,
+        match_res: Optional[TplgSourceMatchResult],
+        in_source_mode: bool,
+        bin_ver: Optional[TplgBinaryVersionInfo] = None,
+        ver_match: Optional[WorkspaceVersionMatch] = None,
+    ) -> None:
+        if tab.banner_box is None:
+            return
+        ch = tab.banner_box.get_first_child()
+        while ch is not None:
+            nxt = ch.get_next_sibling()
+            tab.banner_box.remove(ch)
+            ch = nxt
+
+        bname = os.path.basename(tplg_path)
+        ver_tag = f"[{bin_ver.label}] " if (bin_ver and bin_ver.label) else ""
+        ver_note = ""
+        if ver_match and ver_match.status in ("git_snapshot", "compatible", "mismatch", "ipc3_unsupported"):
+            ver_note = f" • {ver_match.source_desc}"
+
+        if in_source_mode and match_res is not None:
+            vname = match_res.variant.output_name if match_res.variant else "default"
+            msg = (
+                f"Binary '{bname}' {ver_tag}→ matched source {match_res.rel_path} [{vname}] "
+                f"({match_res.diff.similarity_pct:.0f}% — {match_res.diff.summary}){ver_note}"
+            )
+        elif match_res is not None:
+            vname = match_res.variant.output_name if match_res.variant else "default"
+            msg = (
+                f"Decoded binary '{bname}' {ver_tag}• Closest source: {match_res.rel_path} [{vname}] "
+                f"({match_res.diff.similarity_pct:.0f}% — {match_res.diff.summary}){ver_note}"
+            )
+        elif ver_match and ver_match.source_desc:
+            msg = f"Decoded binary '{bname}' {ver_tag}• {ver_match.source_desc}"
+        else:
+            msg = f"Decoded binary '{bname}' {ver_tag}directly (no matching source .conf found in workspace)"
+
+        lbl = Gtk.Label(label=msg, xalign=0.0)
+        lbl.set_hexpand(True)
+        lbl.set_wrap(True)
+        lbl.add_css_class("caption")
+        tab.banner_box.append(lbl)
+
+        if match_res is not None:
+            sw_btn = Gtk.Button(
+                label="View Decompiled Binary" if in_source_mode else f"Open Source ({os.path.basename(match_res.conf_path)})"
+            )
+            sw_btn.add_css_class("flat")
+            target_mode = "binary" if in_source_mode else "source"
+            sw_btn.connect(
+                "clicked",
+                lambda _b, p=tplg_path, m=target_mode: self.open_tplg_file_in_tab(p, force_mode=m),
+            )
+            tab.banner_box.append(sw_btn)
+
+        exp_btn = Gtk.Button(label="Compile & Export .tplg…")
+        exp_btn.add_css_class("flat")
+        exp_btn.connect("clicked", lambda _b: self.action_export_tplg())
+        tab.banner_box.append(exp_btn)
+        tab.banner_box.set_visible(True)
 
     def save_active_tab_to_path(self, target_path: str) -> bool:
         """Serialize and save the active graph tab's view model (or active text buffer) to target_path."""
@@ -2931,7 +3192,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             return False
 
     def action_save(self) -> bool:
-        """Save the active graph tab in-place, or prompt Save As if untitled."""
+        """Save the active graph tab in-place, or prompt Save As if untitled or decoded from binary."""
         active = self.get_active_tab()
         if active is None or active.canvas.vm is None:
             return False
@@ -2940,6 +3201,66 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             self.action_save_as()
             return False
         return self.save_active_tab_to_path(vm.source_file)
+
+    def action_export_tplg(self) -> None:
+        """Compile active graph tab (full topology) and export as a binary .tplg file."""
+        active = self.get_active_tab()
+        if active is None or active.canvas.vm is None or self.compiler is None:
+            return
+        if active.text_editor.is_modified_in_text:
+            active.text_editor.commit_to_diagram()
+        vm = active.canvas.vm
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(f"Compile & Export {vm.title} to .tplg…")
+        if vm.source_tplg:
+            default_name = os.path.basename(vm.source_tplg)
+            init_dir = os.path.dirname(vm.source_tplg)
+        else:
+            stem = (
+                os.path.splitext(os.path.basename(vm.source_file))[0]
+                if vm.source_file
+                else re.sub(r"[^A-Za-z0-9_\-]", "_", vm.title) or "custom-topology"
+            )
+            default_name = f"{stem}.tplg"
+            init_dir = os.path.dirname(vm.source_file) if vm.source_file else (self.workspace.root_dir if self.workspace else "")
+        dialog.set_initial_name(default_name)
+        tplg_filter = Gtk.FileFilter()
+        tplg_filter.set_name("ALSA Topology Binary (*.tplg)")
+        tplg_filter.add_pattern("*.tplg")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(tplg_filter)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(tplg_filter)
+        if init_dir and os.path.isdir(init_dir):
+            dialog.set_initial_folder(Gio.File.new_for_path(init_dir))
+        dialog.save(self, None, self._on_export_tplg_finished)
+
+    def _on_export_tplg_finished(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            gfile = dialog.save_finish(result)
+            if not gfile:
+                return
+            path = gfile.get_path()
+            if not path:
+                return
+            if not path.lower().endswith(".tplg"):
+                path += ".tplg"
+            active = self.get_active_tab()
+            if active is None or active.canvas.vm is None or self.compiler is None:
+                return
+            vm = active.canvas.vm
+            self.left_panel.show_compile_pane()
+            res = self.compiler.compile_graph(
+                vm,
+                prefer_full_topology=(vm.view_kind == "topology"),
+                output_tplg_path=path,
+            )
+            self._on_compile_finished(res, False)
+            if res.success:
+                vm.source_tplg = os.path.abspath(path)
+                self.status_lbl.set_text(f"Compiled & exported: {path} ({res.size_bytes} bytes)")
+        except Exception as exc:
+            self.append_log(f"Error exporting .tplg: {exc}")
 
     def action_save_as(self) -> None:
         """Prompt user with Gtk.FileDialog to save the active graph tab to a chosen .conf path."""
@@ -2950,10 +3271,15 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         dialog = Gtk.FileDialog.new()
         dialog.set_title(f"Save {vm.title} As…")
 
-        default_name = os.path.basename(vm.source_file) if vm.source_file else "custom-topology.conf"
+        if vm.source_file:
+            default_name = os.path.basename(vm.source_file)
+        elif vm.source_tplg:
+            default_name = os.path.splitext(os.path.basename(vm.source_tplg))[0] + ".conf"
+        else:
+            default_name = "custom-topology.conf"
         dialog.set_initial_name(default_name)
 
-        initial_dir = os.path.dirname(vm.source_file) if vm.source_file else ""
+        initial_dir = os.path.dirname(vm.source_file or vm.source_tplg) if (vm.source_file or vm.source_tplg) else ""
         if (not initial_dir or not os.path.isdir(initial_dir)) and self.workspace:
             initial_dir = self.workspace.root_dir
         if initial_dir and os.path.isdir(initial_dir):
@@ -4963,7 +5289,11 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         if not self.canvas.vm or not self.compiler:
             return
         self.left_panel.show_compile_pane()
-        res = self.compiler.compile_graph(self.canvas.vm)
+        vm = self.canvas.vm
+        res = self.compiler.compile_graph(
+            vm,
+            prefer_full_topology=(vm.view_kind == "topology" and bool(vm.source_tplg)),
+        )
         self.append_log(f"Exported compilable .conf to: {res.conf_path}", diagnostics=res.diagnostics)
         self.status_lbl.set_text(f"Exported: {res.conf_path}")
 
@@ -5012,7 +5342,10 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self.compile_btn.set_sensitive(False)
 
         def worker() -> None:
-            res = self.compiler.compile_graph(vm)
+            res = self.compiler.compile_graph(
+                vm,
+                prefer_full_topology=(vm.view_kind == "topology" and bool(vm.source_tplg) and not vm.source_file),
+            )
             GLib.idle_add(self._on_compile_finished, res, False)
 
         threading.Thread(target=worker, daemon=True).start()
