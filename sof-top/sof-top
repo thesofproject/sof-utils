@@ -225,12 +225,16 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
         self.mode_store = Gio.ListStore.new(TargetModeItem)
         local_avail = bool(self.local_probe.get("available", False))
         local_lbl = "Local Device" if local_avail else "Local Device (Unavailable)"
+        local_tip = self.local_probe.get("reason", "")
+        local_warn = self.local_probe.get("warning", "")
+        if local_avail and local_warn and local_warn not in local_tip:
+            local_tip = f"{local_tip} ({local_warn})" if local_tip else local_warn
         self.mode_store.append(
             TargetModeItem(
                 "local",
                 local_lbl,
                 enabled=local_avail,
-                tooltip=self.local_probe.get("reason", ""),
+                tooltip=local_tip,
             )
         )
         self.mode_store.append(
@@ -467,7 +471,11 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
             elif self.backend is None:
                 tip = "No target connected"
             else:
-                tip = "Read-only local DebugFS/SysFS mode (PM control unavailable)"
+                detail = getattr(self.backend, "last_note", "") or self.local_probe.get("warning", "")
+                if detail:
+                    tip = f"Read-only local mode ({detail})"
+                else:
+                    tip = "Read-only local DebugFS/SysFS mode (PM control unavailable)"
             self.btn_wake.set_tooltip_text(tip)
             self.btn_hold_d0.set_tooltip_text(tip)
             if not connected and self.btn_hold_d0.get_active():
@@ -568,11 +576,12 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
                     lbl = getattr(new_be, "transport_label", target)
                     ro = bool(getattr(new_be, "is_read_only", False))
                     err_note = getattr(new_be, "last_error", "")
+                    note_txt = getattr(new_be, "last_note", "") or err_note
                     GLib.idle_add(self._sync_pm_buttons, ro, ok, None)
                     if ok:
                         if not (target.startswith("local:") or target.startswith("/") or target == "local"):
                             GLib.idle_add(self._remember_remote_host, target)
-                        msg = f"Connected: {lbl}" + (f" ({err_note})" if err_note else "")
+                        msg = f"Connected: {lbl}" + (f" ({note_txt})" if note_txt else "")
                         GLib.idle_add(self._set_status, msg)
                         self._poll_once_Async(True)
                     else:
@@ -651,8 +660,8 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
             f"DRAM (L3/IMR): {snap.dram_used_kb:,.0f}/{snap.dram_total_kb:,.0f} KB | "
             f"Tasks: {len(snap.tasks)}"
             + (
-                f" | Note: {getattr(self.backend, 'last_error', '')}"
-                if getattr(self.backend, "last_error", "")
+                f" | Note: {getattr(self.backend, 'last_note', '') or getattr(self.backend, 'last_error', '')}"
+                if (getattr(self.backend, "last_note", "") or getattr(self.backend, "last_error", ""))
                 else ""
             )
         )
@@ -748,11 +757,20 @@ def run_headless_render(args: argparse.Namespace) -> int:
         return 1
 
     is_ro = bool(getattr(backend, "is_read_only", False))
+    conn_note = getattr(backend, "last_note", "") or getattr(backend, "last_error", "")
+    if conn_note:
+        print(f"WARNING: {conn_note}", file=sys.stderr)
     try:
         dash_r = UserDashboardRenderer()
         if args.wake and not is_ro:
             backend.pm_control(SOF_PM_OP_WAKE_HOLD)
             backend.set_perf_measurement_state(2)
+        elif args.wake:
+            print(
+                f"WARNING: --wake ignored: {target} connected in read-only mode "
+                "(requires /dev/sof-dsp0 or remote daemon PM support)",
+                file=sys.stderr,
+            )
 
         snap = None
         valid_polls = 0
