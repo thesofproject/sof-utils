@@ -133,6 +133,8 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self._saved_open_tabs: List[Dict[str, Any]] = []
         self._saved_active_tab_key: str = ""
         self._saved_topology2_dir: str = ""
+        self._text_editor_font_family: str = "Monospace"
+        self._text_editor_font_size: int = 11
         self._restoring_session_tabs: bool = False
         self._applying_programmatic_paned_pos: bool = True
         self._paned_layout_ready: bool = False
@@ -392,13 +394,16 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self._register_win_action("copy", lambda: self.action_copy())
         self._register_win_action("paste", lambda: self.action_paste())
         self._register_win_action("delete_selected", self.action_delete_selected)
+        self._register_win_action("find_text", lambda: self.action_find_text(with_replace=False))
+        self._register_win_action("replace_text", lambda: self.action_find_text(with_replace=True))
+        self._register_win_action("goto_line", self.action_goto_line)
 
         self._register_win_action("fit_graph", lambda: self.canvas.fit_to_view())
         self._register_win_action("auto_layout", lambda: self._on_relayout_clicked(None))
         self._register_win_action("toggle_text_mode", lambda: self.toggle_active_tab_text_mode())
-        self._register_win_action("zoom_in", lambda: self.canvas.zoom_in())
-        self._register_win_action("zoom_out", lambda: self.canvas.zoom_out())
-        self._register_win_action("reset_zoom", lambda: self.canvas.reset_zoom_1to1())
+        self._register_win_action("zoom_in", self.action_zoom_in)
+        self._register_win_action("zoom_out", self.action_zoom_out)
+        self._register_win_action("reset_zoom", self.action_reset_zoom)
         self._register_win_action(
             "toggle_fullscreen",
             lambda: self.unfullscreen() if self.is_fullscreen() else self.fullscreen(),
@@ -442,9 +447,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 "win.export_pdf": ["<Control>e"],
                 "win.close_tab": ["<Control>w"],
                 "win.toggle_text_mode": ["<Control>t"],
-                "win.zoom_in": ["<Control>plus", "<Control>equal"],
-                "win.zoom_out": ["<Control>minus"],
-                "win.reset_zoom": ["<Control>0"],
+                "win.find_text": ["<Control>f"],
+                "win.replace_text": ["<Control>h"],
+                "win.goto_line": ["<Control>g"],
+                "win.zoom_in": ["<Control>plus", "<Control>equal", "<Control>KP_Add"],
+                "win.zoom_out": ["<Control>minus", "<Control>KP_Subtract"],
+                "win.reset_zoom": ["<Control>0", "<Control>KP_0"],
                 "win.toggle_fullscreen": ["F11"],
             }
             for act_name, keys in accels.items():
@@ -499,6 +507,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         edit_del_sec = Gio.Menu.new()
         edit_del_sec.append("Delete", "win.delete_selected")
         edit_menu.append_section(None, edit_del_sec)
+
+        edit_find_sec = Gio.Menu.new()
+        edit_find_sec.append("Find…", "win.find_text")
+        edit_find_sec.append("Find & Replace…", "win.replace_text")
+        edit_find_sec.append("Go to Line…", "win.goto_line")
+        edit_menu.append_section(None, edit_find_sec)
 
         menubar_model.append_submenu("Edit", edit_menu)
 
@@ -1890,6 +1904,11 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 self._saved_active_tab_key = data["active_tab_key"]
             if "last_topology2_dir" in data and isinstance(data["last_topology2_dir"], str):
                 self._saved_topology2_dir = data["last_topology2_dir"]
+            if "text_editor_font_family" in data and isinstance(data["text_editor_font_family"], str):
+                if data["text_editor_font_family"].strip():
+                    self._text_editor_font_family = data["text_editor_font_family"].strip()
+            if "text_editor_font_size" in data and isinstance(data["text_editor_font_size"], (int, float)):
+                self._text_editor_font_size = max(8, min(36, int(data["text_editor_font_size"])))
         except Exception as exc:
             debug_log_line("UI-STATE", f"Failed to load '{path}': {exc}")
 
@@ -1974,6 +1993,8 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                     if (getattr(self, "workspace", None) and self.workspace.root_dir)
                     else self._saved_topology2_dir
                 ),
+                "text_editor_font_family": self._text_editor_font_family,
+                "text_editor_font_size": self._text_editor_font_size,
             }
             parent_dir = os.path.dirname(path)
             if parent_dir:
@@ -2292,13 +2313,33 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         dirty_mark = " •" if vm.dirty else ""
         return f"{icon} {base}{dirty_mark}"
 
+    def _get_active_text_editor(self) -> Optional[TopologyTextEditor]:
+        active = self.get_active_tab()
+        if active is not None and active.view_stack.get_visible_child_name() == "text":
+            return active.text_editor
+        return None
+
+    def _on_text_editor_state_changed(self) -> None:
+        self._update_undo_redo_buttons()
+        self._update_active_tab_header()
+
+    def _on_text_editor_font_changed(self, font_family: str, font_size_pt: int) -> None:
+        self._text_editor_font_family = font_family
+        self._text_editor_font_size = font_size_pt
+        for t in self.graph_tabs:
+            t.text_editor.set_font(font_family=font_family, font_size_pt=font_size_pt, notify=False)
+        self._schedule_ui_state_save()
+
     def _update_active_tab_header(self) -> None:
         tab = self.get_active_tab()
         if tab is None:
             return
         vm = tab.canvas.vm
         is_src = tab.tab_key.startswith("source:") or tab.mode_switch_btn.get_active()
-        tab.title_lbl.set_text(self._format_tab_title(vm, tab.primary_id, is_source_mode=is_src))
+        title_txt = self._format_tab_title(vm, tab.primary_id, is_source_mode=is_src)
+        if tab.text_editor.is_modified_in_text and not title_txt.endswith(" •"):
+            title_txt += " •"
+        tab.title_lbl.set_text(title_txt)
         if vm is not None:
             loc = vm.source_file or vm.source_tplg or "(Unsaved)"
             tip = f"{vm.title}\nFile: {loc}"
@@ -2339,7 +2380,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             new_canvas.ignore_tick0_underrun = self.sched_ignore_tick0_chk.get_active()
         new_canvas.set_graph(vm, self.workspace)
 
-        new_text_editor = TopologyTextEditor()
+        new_text_editor = TopologyTextEditor(
+            on_edit_state_changed=self._on_text_editor_state_changed,
+            on_font_changed=self._on_text_editor_font_changed,
+            font_family=self._text_editor_font_family,
+            font_size_pt=self._text_editor_font_size,
+        )
 
         banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         banner_box.set_margin_top(4)
@@ -2570,6 +2616,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 f"Text Editor mode: {vm.title if vm else tab_page.primary_id} "
                 f"(Edit .conf text directly — changes sync to diagram)"
             )
+            self._update_undo_redo_buttons()
         else:
             debug_log_action("TAB-MODE", f"Switch tab '{tab_page.primary_id}' to Visual Graph mode")
             btn.set_label("</> Text")
@@ -3366,13 +3413,23 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             pass
 
     def action_select_all(self) -> int:
-        """Select all nodes and containers on the active graph tab."""
+        """Select all text (when in Text Editor) or all nodes/containers on the active graph tab."""
+        te = self._get_active_text_editor()
+        if te is not None:
+            te.select_all()
+            self.status_lbl.set_text("Selected all text")
+            return 1
         cnt = self.canvas.select_all()
         self.status_lbl.set_text(f"Selected all ({cnt} items)")
         return cnt
 
     def action_copy(self) -> int:
-        """Copy selected nodes/containers on the active graph tab to clipboard."""
+        """Copy selected text (in Text Editor) or selected nodes/containers to clipboard."""
+        te = self._get_active_text_editor()
+        if te is not None:
+            te.copy_clipboard()
+            self.status_lbl.set_text("Copied text to clipboard")
+            return 1
         cnt = self.canvas.copy_selected()
         if cnt > 0:
             self.status_lbl.set_text(f"Copied {cnt} item(s) to clipboard")
@@ -3381,7 +3438,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         return cnt
 
     def action_cut(self) -> int:
-        """Cut selected nodes/containers on the active graph tab to clipboard."""
+        """Cut selected text (in Text Editor) or selected nodes/containers to clipboard."""
+        te = self._get_active_text_editor()
+        if te is not None:
+            te.cut_clipboard()
+            self.status_lbl.set_text("Cut text to clipboard")
+            return 1
         cnt = self.canvas.cut_selected()
         if cnt > 0:
             self._update_active_tab_header()
@@ -3391,7 +3453,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         return cnt
 
     def action_paste(self) -> int:
-        """Paste clipboard nodes/containers into the active graph tab."""
+        """Paste clipboard text (in Text Editor) or nodes/containers into active tab."""
+        te = self._get_active_text_editor()
+        if te is not None:
+            te.paste_clipboard()
+            self.status_lbl.set_text("Pasted clipboard text")
+            return 1
         cnt = self.canvas.paste_clipboard()
         if cnt > 0:
             self._update_active_tab_header()
@@ -3401,9 +3468,56 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         return cnt
 
     def action_delete_selected(self) -> None:
-        """Delete selected nodes, containers, or route edge on the active graph tab."""
+        """Delete selected text (in Text Editor) or selected nodes/containers/edge."""
+        te = self._get_active_text_editor()
+        if te is not None:
+            te.delete_selection()
+            self._update_active_tab_header()
+            return
         self.canvas.delete_selected()
         self._update_active_tab_header()
+
+    def action_find_text(self, with_replace: bool = False) -> None:
+        """Open Find / Replace bar in the active tab's Text Editor (switching to Text mode if needed)."""
+        active = self.get_active_tab()
+        if active is None:
+            return
+        if not active.mode_switch_btn.get_active():
+            active.mode_switch_btn.set_active(True)
+        active.text_editor.open_find_bar(with_replace=with_replace)
+
+    def action_goto_line(self) -> None:
+        """Open Go-to-Line bar in the active tab's Text Editor (switching to Text mode if needed)."""
+        active = self.get_active_tab()
+        if active is None:
+            return
+        if not active.mode_switch_btn.get_active():
+            active.mode_switch_btn.set_active(True)
+        active.text_editor.open_goto_line_bar()
+
+    def action_zoom_in(self) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            pt = te.zoom_in()
+            self.status_lbl.set_text(f"Editor font: {te.font_family} {pt}pt")
+            return
+        self.canvas.zoom_in()
+
+    def action_zoom_out(self) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            pt = te.zoom_out()
+            self.status_lbl.set_text(f"Editor font: {te.font_family} {pt}pt")
+            return
+        self.canvas.zoom_out()
+
+    def action_reset_zoom(self) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            pt = te.reset_zoom()
+            self.status_lbl.set_text(f"Editor font reset: {te.font_family} {pt}pt")
+            return
+        self.canvas.reset_zoom_1to1()
 
     def _get_ordered_enabled_tb_io_nodes(
         self,
@@ -5246,6 +5360,14 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         self.status_lbl.set_text(f"Updated attribute '{key}' = '{new_val}'")
 
     def _on_undo_clicked(self, _btn: Optional[Gtk.Button]) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            if te.undo():
+                debug_log_action("TEXT-UNDO", "Undid text edit")
+                self._update_undo_redo_buttons()
+                self._update_active_tab_header()
+                self.status_lbl.set_text("Undid text edit")
+            return
         desc = self.canvas.history.undo_description
         if self.canvas.undo():
             debug_log_action("UNDO", f"Undid '{desc}'")
@@ -5255,6 +5377,14 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             self.status_lbl.set_text(f"Undid: {desc}")
 
     def _on_redo_clicked(self, _btn: Optional[Gtk.Button]) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            if te.redo():
+                debug_log_action("TEXT-REDO", "Redid text edit")
+                self._update_undo_redo_buttons()
+                self._update_active_tab_header()
+                self.status_lbl.set_text("Redid text edit")
+            return
         desc = self.canvas.history.redo_description
         if self.canvas.redo():
             debug_log_action("REDO", f"Redid '{desc}'")
@@ -5264,6 +5394,13 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             self.status_lbl.set_text(f"Redid: {desc}")
 
     def _update_undo_redo_buttons(self) -> None:
+        te = self._get_active_text_editor()
+        if te is not None:
+            if hasattr(self, "undo_action") and self.undo_action is not None:
+                self.undo_action.set_enabled(te.can_undo)
+            if hasattr(self, "redo_action") and self.redo_action is not None:
+                self.redo_action.set_enabled(te.can_redo)
+            return
         h = self.canvas.history
         if hasattr(self, "undo_action") and self.undo_action is not None:
             self.undo_action.set_enabled(h.can_undo)
