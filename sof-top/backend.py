@@ -2496,32 +2496,61 @@ def probe_local_sof_device(cdev_path: str = "/dev/sof-dsp0") -> dict:
     """
     hw = _discover_sof_pci_and_card()
     dbg_root, dbg_perm_denied = _discover_debugfs_sof()
+    cdev_disp = cdev_path or "/dev/sof-dsp0"
     has_cdev = os.path.exists(cdev_path) if cdev_path else False
+    cdev_accessible = bool(has_cdev and os.access(cdev_path, os.R_OK | os.W_OK))
+    cdev_perm_denied = bool(has_cdev and not cdev_accessible)
     has_pci_or_card = bool(hw["bdf"] or hw["driver"] or hw["card_index"] >= 0)
     has_debugfs = dbg_root is not None
 
     # Local device counts as available only if SOF hardware/driver/debugfs/cdev exists
     available = has_pci_or_card or has_debugfs or has_cdev
 
+    dbg_warning = ""
+    if dbg_perm_denied:
+        dbg_warning = "SOF DebugFS permission denied (run with sudo for full telemetry)"
+    elif not has_debugfs:
+        dbg_warning = "SOF DebugFS (/sys/kernel/debug/sof) not present/mounted"
+
+    cdev_warning = ""
+    if not has_cdev:
+        cdev_warning = f"{cdev_disp} not present (PM wake/hold-d0 and IOCTL stats unavailable)"
+    elif cdev_perm_denied:
+        cdev_warning = f"{cdev_disp} permission denied (need rw access for PM wake/hold-d0 and IOCTL stats)"
+
     mode = "none"
     reason = ""
+    warning = ""
     if not available:
-        reason = "No local SOF audio device found (no SOF PCI/ALSA device or debugfs)"
+        if dbg_perm_denied:
+            reason = (
+                f"SOF DebugFS permission denied (run with sudo), and no SOF PCI/ALSA device or "
+                f"{cdev_disp} found"
+            )
+        else:
+            reason = (
+                f"No local SOF kernel devices found (no SOF PCI/ALSA/DebugFS or {cdev_disp})"
+            )
+        warning = reason
     elif has_debugfs and not dbg_perm_denied:
         mode = "debugfs"
         reason = f"Local DebugFS ({dbg_root})" + (f" + SysFS ({hw['bdf']})" if hw["bdf"] else "")
+        warning = cdev_warning
     elif has_pci_or_card:
         mode = "sysfs"
-        if dbg_perm_denied:
-            reason = (
-                f"Local SysFS ({hw['bdf'] or hw['platform']}); DebugFS permission denied "
-                f"(run with sudo for full telemetry)"
-            )
-        else:
-            reason = f"Local SysFS ({hw['bdf'] or hw['platform']})"
+        notes = [n for n in (dbg_warning, cdev_warning) if n]
+        warning = "; ".join(notes)
+        reason = f"Local SysFS ({hw['bdf'] or hw['platform']})" + (f"; {warning}" if warning else "")
     elif has_cdev:
         mode = "cdev"
-        reason = f"Local CDEV ({cdev_path})"
+        if cdev_perm_denied:
+            notes = [n for n in (cdev_warning, "no SOF PCI/ALSA/DebugFS found") if n]
+            warning = "; ".join(notes)
+            reason = f"Local CDEV ({cdev_disp}; {cdev_warning})"
+        else:
+            notes = [n for n in ("SOF PCI/ALSA SysFS not present", dbg_warning) if n]
+            warning = "; ".join(notes)
+            reason = f"Local CDEV ({cdev_disp})"
 
     return {
         "available": available,
@@ -2530,13 +2559,17 @@ def probe_local_sof_device(cdev_path: str = "/dev/sof-dsp0") -> dict:
         "has_card": hw["card_index"] >= 0,
         "has_debugfs": has_debugfs,
         "debugfs_perm_denied": dbg_perm_denied,
+        "cdev_path": cdev_disp,
         "has_cdev": has_cdev,
+        "cdev_accessible": cdev_accessible,
+        "cdev_perm_denied": cdev_perm_denied,
         "debugfs_root": dbg_root or "",
         "bdf": hw["bdf"],
         "driver": hw["driver"],
         "platform": hw["platform"],
         "card_index": hw["card_index"],
         "reason": reason,
+        "warning": warning,
     }
 
 
@@ -2866,29 +2899,50 @@ class LocalCdevBackend(RemoteTcpBackend):
         self.is_read_only: bool = True
         self.transport_label: str = "Local DebugFS/SysFS (Read-Only)"
         self.last_error: str = ""
+        self.last_note: str = ""
+        self._connect_note: str = ""
         self._sys_reader: Optional[_LocalSysfsDebugfsReader] = None
 
     def connect(self) -> bool:
         self.close()
         self.last_error = ""
+        self.last_note = ""
+        self._connect_note = ""
         spec = self.cdev_path
 
         # Explicit character device path (e.g. /dev/sof-dsp0)
         if spec.startswith("/dev/"):
+            probe = probe_local_sof_device(spec)
             try:
                 self.cdev_fd = os.open(spec, os.O_RDWR)
                 self.mode = "cdev"
                 self.is_read_only = False
                 self.transport_label = f"Local CDEV ({spec})"
+                notes = []
+                if not probe["has_pci"] and not probe["has_card"]:
+                    notes.append("SOF PCI/ALSA SysFS not present")
+                if probe["debugfs_perm_denied"]:
+                    notes.append("SOF DebugFS permission denied (run with sudo for full telemetry)")
+                elif not probe["has_debugfs"]:
+                    notes.append("SOF DebugFS (/sys/kernel/debug/sof) not present/mounted")
+                self._connect_note = "; ".join(notes)
+                self.last_note = self._connect_note
                 return True
             except OSError as e:
                 self.cdev_fd = -1
-                self.last_error = f"Cannot open {spec}: {e.strerror or e}"
+                if probe["has_debugfs"] or probe["has_pci"] or probe["has_card"]:
+                    self.last_error = (
+                        f"Cannot open {spec}: {e.strerror or e} "
+                        f"(SysFS/DebugFS present; use --local auto for read-only mode)"
+                    )
+                else:
+                    self.last_error = f"Cannot open {spec}: {e.strerror or e}"
                 return False
 
         # Read-only DebugFS + SysFS + ProcFS mode (default for 'auto', 'debugfs', 'sysfs', or debugfs dir)
         dbg_override = spec if spec.startswith("/") else ""
         reader = _LocalSysfsDebugfsReader(debugfs_override=dbg_override)
+        probe = probe_local_sof_device()
         if reader.discover():
             self._sys_reader = reader
             self.mode = "debugfs"
@@ -2897,11 +2951,48 @@ class LocalCdevBackend(RemoteTcpBackend):
                 self.transport_label = f"Local DebugFS/SysFS ({reader.debugfs_root}, RO)"
             else:
                 self.transport_label = "Local SysFS (RO)"
+
+            notes = []
             if reader.debugfs_perm_denied:
-                self.last_error = "DebugFS permission denied (run with sudo for full telemetry)"
+                notes.append("SOF DebugFS permission denied (run with sudo for full telemetry)")
+            elif not reader.debugfs_root:
+                notes.append("SOF DebugFS (/sys/kernel/debug/sof) not present/mounted")
+            if spec in ("auto", "sysfs", "debugfs"):
+                if not probe.get("has_cdev"):
+                    notes.append(
+                        f"{probe.get('cdev_path', '/dev/sof-dsp0')} not present "
+                        f"(PM wake/hold-d0 and IOCTL stats unavailable)"
+                    )
+                elif probe.get("cdev_perm_denied"):
+                    notes.append(
+                        f"{probe.get('cdev_path', '/dev/sof-dsp0')} permission denied "
+                        f"(need rw access for PM wake/hold-d0 and IOCTL stats)"
+                    )
+            self._connect_note = "; ".join(notes)
+            self.last_note = self._connect_note
             return True
 
-        self.last_error = "No local SOF audio device or DebugFS found"
+        # In auto mode, fall back to /dev/sof-dsp0 when neither DebugFS nor SysFS is available
+        cdev_default = probe.get("cdev_path", "/dev/sof-dsp0")
+        if spec == "auto" and probe.get("has_cdev"):
+            try:
+                self.cdev_fd = os.open(cdev_default, os.O_RDWR)
+                self.mode = "cdev"
+                self.is_read_only = False
+                self.transport_label = f"Local CDEV ({cdev_default})"
+                self._connect_note = (
+                    probe.get("warning") or "SOF SysFS/DebugFS not present; using Local CDEV"
+                )
+                self.last_note = self._connect_note
+                return True
+            except OSError as e:
+                self.cdev_fd = -1
+                self.last_error = (
+                    f"No SOF SysFS/DebugFS found and cannot open {cdev_default}: {e.strerror or e}"
+                )
+                return False
+
+        self.last_error = probe.get("reason") or "No local SOF kernel devices found"
         return False
 
     def close(self):
@@ -3021,8 +3112,11 @@ class LocalCdevBackend(RemoteTcpBackend):
         if self._sys_reader is not None and self.cdev_fd < 0:
             raw_snap = self._sys_reader.poll_raw_snapshot(self.parser)
             if not raw_snap:
+                self.last_error = self._sys_reader.last_note or "Local DebugFS/SysFS telemetry read failed"
                 return TelemetrySnapshot(timestamp=time.time(), connected=False)
-            self.last_error = self._sys_reader.last_note
+            poll_notes = [n for n in (self._connect_note, self._sys_reader.last_note) if n]
+            self.last_note = "; ".join(poll_notes)
+            self.last_error = ""
             self.poll_counter += 1
             return self.parser.parse_composite_snapshot(raw_snap, wire_len=len(raw_snap))
 

@@ -741,6 +741,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGTERM, _on_sig)
 
     is_ro = bool(getattr(backend, "is_read_only", False))
+    conn_note = getattr(backend, "last_note", "") or getattr(backend, "last_error", "")
+    if conn_note:
+        print(f"WARNING: {conn_note}", file=sys.stderr)
     held_d0 = False
     perf_done = False
     broken_pipe = False
@@ -784,6 +787,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     bool(pm_info.get("pm_runtime_active")),
                     int(pm_info.get("fw_state", 0)),
                 )
+        elif args.wake or args.hold_d0:
+            flags = " / ".join(
+                f for f, on in (("--wake", args.wake), ("--hold-d0", args.hold_d0)) if on
+            )
+            print(
+                f"WARNING: {flags} ignored: {target} connected in read-only mode "
+                "(requires /dev/sof-dsp0 or remote daemon PM support)",
+                file=sys.stderr,
+            )
 
         # Warmup poll so tick-rate deltas populate even on a single snapshot
         if count == 1 and args.warmup_ms > 0:
