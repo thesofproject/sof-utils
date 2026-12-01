@@ -79,14 +79,28 @@ SND_SOC_TPLG_TUPLE_TYPE_WORD = 4
 SND_SOC_TPLG_TUPLE_TYPE_SHORT = 5
 
 # SOF Topology Tokens (from src/include/kernel/tokens.h)
+SOF_TKN_DAI_TYPE = 154
+SOF_TKN_DAI_INDEX = 155
+SOF_TKN_DAI_DIRECTION = 156
+
+SOF_TKN_SCHED_PERIOD = 200
 SOF_TKN_SCHED_PRIORITY = 201
 SOF_TKN_SCHED_CORE = 203
+SOF_TKN_SCHED_TIME_DOMAIN = 205
+SOF_TKN_SCHED_DYNAMIC_PIPELINE = 206
+SOF_TKN_SCHED_LP_MODE = 207
+SOF_TKN_SCHED_USE_CHAIN_DMA = 209
+SOF_TKN_SCHED_KCPS = 210
+SOF_TKN_SCHED_DIRECTION = 211
+SOF_TKN_SCHED_DIRECTION_VALID = 212
+
 SOF_TKN_GAIN_RAMP_TYPE = 260
 SOF_TKN_GAIN_RAMP_DURATION = 261
 SOF_TKN_GAIN_VAL = 262
 SOF_TKN_SRC_RATE_OUT = 301
 SOF_TKN_ASRC_RATE_OUT = 321
 SOF_TKN_ASRC_OPERATION_MODE = 323
+SOF_TKN_COMP_FORMAT = 402
 SOF_TKN_COMP_CORE_ID = 404
 SOF_TKN_COMP_UUID = 405
 SOF_TKN_COMP_CPC = 406
@@ -97,29 +111,40 @@ SOF_TKN_COMP_INPUT_PIN_BINDING_WNAME = 413
 SOF_TKN_COMP_OUTPUT_PIN_BINDING_WNAME = 414
 SOF_TKN_COMP_NUM_INPUT_AUDIO_FORMATS = 415
 SOF_TKN_COMP_NUM_OUTPUT_AUDIO_FORMATS = 416
+SOF_TKN_COMP_NO_WNAME_IN_KCONTROL_NAME = 417
 SOF_TKN_COMP_SCHED_DOMAIN = 418
 SOF_TKN_COMP_DOMAIN_ID = 419
 SOF_TKN_COMP_STACK_BYTES = 420
 SOF_TKN_COMP_HEAP_BYTES = 421
+SOF_TKN_STREAM_CAPTURE_COMPATIBLE_D0I3 = 1201
+SOF_TKN_MIXER_TYPE = 1700
 
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_RATE = 1900
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_BIT_DEPTH = 1901
+SOF_TKN_CAVS_AUDIO_FORMAT_IN_VALID_BITS = 1902
+SOF_TKN_CAVS_AUDIO_FORMAT_IN_CHANNELS = 1903
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_MAP = 1904
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_CFG = 1905
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_INTERLEAVING_STYLE = 1906
 SOF_TKN_CAVS_AUDIO_FORMAT_IN_FMT_CFG = 1907
+SOF_TKN_CAVS_AUDIO_FORMAT_IN_SAMPLE_TYPE = 1908
 SOF_TKN_CAVS_AUDIO_FORMAT_INPUT_PIN_INDEX = 1909
 
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_RATE = 1930
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_BIT_DEPTH = 1931
+SOF_TKN_CAVS_AUDIO_FORMAT_OUT_VALID_BITS = 1932
+SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CHANNELS = 1933
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_MAP = 1934
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_CFG = 1935
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_INTERLEAVING_STYLE = 1936
 SOF_TKN_CAVS_AUDIO_FORMAT_OUT_FMT_CFG = 1937
+SOF_TKN_CAVS_AUDIO_FORMAT_OUT_SAMPLE_TYPE = 1938
 SOF_TKN_CAVS_AUDIO_FORMAT_OUTPUT_PIN_INDEX = 1939
 
 SOF_TKN_CAVS_AUDIO_FORMAT_IBS = 1970
 SOF_TKN_CAVS_AUDIO_FORMAT_OBS = 1971
+SOF_TKN_COMP_NODE_TYPE = 1980
+SOF_TKN_DEEP_BUFFER_DMA_MS = 1981
 
 # Testbench Module IDs (from tools/testbench/include/testbench/topology_ipc4.h)
 TB_COPIER_MODULE_ID = 0x1
@@ -253,7 +278,9 @@ class TplgKcontrolDesc:
     widget_name: str = ""
     pipeline_id: int = 0
     # Mixer fields
+    min_val: int = 0
     max_val: int = 0
+    invert: int = 0
     num_channels: int = 2
     scale_min: int = 0
     scale_step: int = 0
@@ -263,11 +290,12 @@ class TplgKcontrolDesc:
     curve_duration: int = 0
     # Enum fields
     enum_texts: List[str] = field(default_factory=list)
-    # Bytes fields (ABI header + payload)
+    # Bytes fields (ABI header + payload + raw private payload)
     abi_magic: int = 0
     abi_type: int = 0      # param_id for LARGE_CONFIG_SET
     abi_size: int = 0
     abi_data: bytes = b""
+    raw_priv_data: bytes = b""
 
     def default_step_value(self) -> int:
         """Return the 0 dB step index for volume controls, 1 for switches, or 0 for enums."""
@@ -288,6 +316,46 @@ class TplgPipelineDesc:
     priority: int = 0
     instance_id: int = 0
     mem_usage: int = 0
+    period: int = 0
+    time_domain: int = 0
+    dynamic_pipeline: int = 0
+    lp_mode: int = 0
+    direction: int = 0
+    direction_valid: int = 0
+    word_tokens: Dict[int, int] = field(default_factory=dict)
+    str_tokens: Dict[int, str] = field(default_factory=dict)
+
+
+@dataclass
+class TplgHwConfigDesc:
+    config_id: int = 0
+    fmt: int = 0
+    mclk_rate: int = 0
+    bclk_rate: int = 0
+    fsync_rate: int = 0
+    tdm_slots: int = 0
+    tdm_slot_width: int = 0
+
+
+@dataclass
+class TplgLinkDesc:
+    link_id: int = 0
+    name: str = ""
+    stream_name: str = ""
+    default_hw_config_id: int = 0
+    hw_configs: List[TplgHwConfigDesc] = field(default_factory=list)
+    word_tokens: Dict[int, int] = field(default_factory=dict)
+    str_tokens: Dict[int, str] = field(default_factory=dict)
+
+
+@dataclass
+class TplgDaiDesc:
+    dai_id: int = 0
+    name: str = ""
+    playback: int = 0
+    capture: int = 0
+    word_tokens: Dict[int, int] = field(default_factory=dict)
+    str_tokens: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -307,6 +375,8 @@ class TplgWidgetDesc:
     is_pages: int = 0
     cpc: int = 0
     uuid_bytes: bytes = b"\x00" * 16
+    orig_dapm_type: int = 0
+    orig_uuid_bytes: bytes = b"\x00" * 16
     num_input_pins: int = 1
     num_output_pins: int = 1
     input_pin_binding: List[str] = field(default_factory=list)
@@ -320,7 +390,10 @@ class TplgWidgetDesc:
     src_sink_rate: int = 0
     asrc_out_freq: int = 0
     asrc_mode: int = 0
+    word_tokens: Dict[int, int] = field(default_factory=dict)
+    str_tokens: Dict[int, str] = field(default_factory=dict)
     kcontrols: List[TplgKcontrolDesc] = field(default_factory=list)
+    orig_kcontrols: List[TplgKcontrolDesc] = field(default_factory=list)
     # Computed during prepare pass
     in_audio_fmt: Ipc4AudioFormat = field(default_factory=Ipc4AudioFormat)
     out_audio_fmt: Ipc4AudioFormat = field(default_factory=Ipc4AudioFormat)
@@ -345,6 +418,23 @@ class TplgPcmDesc:
     capture_stream_name: str
     playback_host_name: str = ""
     capture_host_name: str = ""
+    playback: int = 0
+    capture: int = 0
+    compress: int = 0
+    pb_formats: int = 0
+    pb_rates: int = 0
+    pb_rate_min: int = 0
+    pb_rate_max: int = 0
+    pb_channels_min: int = 0
+    pb_channels_max: int = 0
+    cap_formats: int = 0
+    cap_rates: int = 0
+    cap_rate_min: int = 0
+    cap_rate_max: int = 0
+    cap_channels_min: int = 0
+    cap_channels_max: int = 0
+    capture_compatible_d0i3: int = 0
+    word_tokens: Dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -355,6 +445,29 @@ class TplgIpc4Topology:
     routes: List[TplgRouteDesc] = field(default_factory=list)
     pcms: List[TplgPcmDesc] = field(default_factory=list)
     kcontrols: List[TplgKcontrolDesc] = field(default_factory=list)
+    links: List[TplgLinkDesc] = field(default_factory=list)
+    dais: List[TplgDaiDesc] = field(default_factory=list)
+    abi_version: int = 0
+    tplg_version: int = 0
+    manifest_priv: bytes = b""
+    sof_abi_bytes: bytes = b""
+    sof_abi_major: int = 0
+    sof_abi_minor: int = 0
+    sof_abi_patch: int = 0
+    ipc_protocol: str = ""  # "IPC4", "IPC3", or ""
+    block_counts: Dict[int, int] = field(default_factory=dict)
+
+    @property
+    def sof_abi_tuple(self) -> Optional[Tuple[int, int, int]]:
+        if self.sof_abi_major > 0:
+            return (self.sof_abi_major, self.sof_abi_minor, self.sof_abi_patch)
+        return None
+
+    @property
+    def sof_abi_str(self) -> str:
+        if self.sof_abi_major > 0:
+            return f"{self.sof_abi_major}.{self.sof_abi_minor}.{self.sof_abi_patch}"
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -882,10 +995,47 @@ class TplgIpc4Parser:
             ) = struct.unpack_from("<9I", data, off)
             if hdr_size != 36 or off + 36 + payload_size > size:
                 break
+            tplg.block_counts[hdr_type] = tplg.block_counts.get(hdr_type, 0) + hdr_count
+            if tplg.abi_version == 0 and _abi:
+                tplg.abi_version = _abi
+            if tplg.tplg_version == 0 and _version:
+                tplg.tplg_version = _version
             block_end = off + 36 + payload_size
             off += 36
 
-            if hdr_type == SND_SOC_TPLG_TYPE_DAPM_WIDGET:
+            if hdr_type == SND_SOC_TPLG_TYPE_MANIFEST:
+                if off + 112 <= block_end:
+                    priv_sz = struct.unpack_from("<I", data, off + 108)[0]
+                    if off + 112 + priv_sz <= block_end:
+                        tplg.manifest_priv = data[off + 112:off + 112 + priv_sz]
+                        if priv_sz >= 6 and tplg.manifest_priv[1] == 0 and tplg.manifest_priv[3] == 0 and tplg.manifest_priv[5] == 0:
+                            # IPC4 manifest encodes SOF ABI as three 16-bit LE values
+                            maj, min_v, pat = struct.unpack_from("<3H", tplg.manifest_priv, 0)
+                            if 1 <= maj <= 255:
+                                tplg.sof_abi_bytes = tplg.manifest_priv[:6]
+                                tplg.sof_abi_major = maj
+                                tplg.sof_abi_minor = min_v
+                                tplg.sof_abi_patch = pat
+                                tplg.ipc_protocol = "IPC4"
+                        elif priv_sz == 3 or (priv_sz >= 3 and tplg.manifest_priv[1] != 0):
+                            # IPC3 manifest encodes SOF ABI as three 8-bit values (major, minor, patch)
+                            maj, min_v, pat = struct.unpack_from("<3B", tplg.manifest_priv, 0)
+                            if 1 <= maj <= 255:
+                                tplg.sof_abi_bytes = tplg.manifest_priv[:3]
+                                tplg.sof_abi_major = maj
+                                tplg.sof_abi_minor = min_v
+                                tplg.sof_abi_patch = pat
+                                tplg.ipc_protocol = "IPC3"
+                        elif priv_sz >= 6:
+                            maj, min_v, pat = struct.unpack_from("<3H", tplg.manifest_priv, 0)
+                            if 1 <= maj <= 255 and min_v <= 4095 and pat <= 4095:
+                                tplg.sof_abi_bytes = tplg.manifest_priv[:6]
+                                tplg.sof_abi_major = maj
+                                tplg.sof_abi_minor = min_v
+                                tplg.sof_abi_patch = pat
+                                tplg.ipc_protocol = "IPC4"
+
+            elif hdr_type == SND_SOC_TPLG_TYPE_DAPM_WIDGET:
                 pipeline_id = hdr_index
                 for _ in range(hdr_count):
                     if off + 132 > block_end:
@@ -926,6 +1076,14 @@ class TplgIpc4Parser:
                             core_id=p_core,
                             priority=p_prio,
                             instance_id=pipeline_id,
+                            period=word_map.get(SOF_TKN_SCHED_PERIOD, 0),
+                            time_domain=word_map.get(SOF_TKN_SCHED_TIME_DOMAIN, 0),
+                            dynamic_pipeline=word_map.get(SOF_TKN_SCHED_DYNAMIC_PIPELINE, 0),
+                            lp_mode=word_map.get(SOF_TKN_SCHED_LP_MODE, 0),
+                            direction=word_map.get(SOF_TKN_SCHED_DIRECTION, 0),
+                            direction_valid=word_map.get(SOF_TKN_SCHED_DIRECTION_VALID, 0),
+                            word_tokens=dict(word_map),
+                            str_tokens=dict(str_map),
                         )
                         # Consume any attached kcontrols if present
                         off, _ = TplgIpc4Parser._parse_widget_controls(
@@ -957,6 +1115,8 @@ class TplgIpc4Parser:
                         is_pages=word_map.get(SOF_TKN_COMP_IS_PAGES, 0),
                         cpc=cpc,
                         uuid_bytes=uuid_val,
+                        orig_dapm_type=w_id,
+                        orig_uuid_bytes=uuid_val,
                         num_input_pins=word_map.get(SOF_TKN_COMP_NUM_INPUT_PINS, 1) or 1,
                         num_output_pins=word_map.get(SOF_TKN_COMP_NUM_OUTPUT_PINS, 1) or 1,
                         pga_target_volume=word_map.get(SOF_TKN_GAIN_VAL, 0x7FFFFFFF),
@@ -965,6 +1125,8 @@ class TplgIpc4Parser:
                         src_sink_rate=word_map.get(SOF_TKN_SRC_RATE_OUT, 0),
                         asrc_out_freq=word_map.get(SOF_TKN_ASRC_RATE_OUT, 0),
                         asrc_mode=word_map.get(SOF_TKN_ASRC_OPERATION_MODE, 0),
+                        word_tokens=dict(word_map),
+                        str_tokens=dict(str_map),
                     )
 
                     # Parse pin audio formats & bindings
@@ -975,19 +1137,28 @@ class TplgIpc4Parser:
                         {
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_RATE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_BIT_DEPTH,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_IN_VALID_BITS,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_IN_CHANNELS,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_MAP,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_CFG,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_INTERLEAVING_STYLE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IN_FMT_CFG,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_IN_SAMPLE_TYPE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_INPUT_PIN_INDEX,
                             SOF_TKN_CAVS_AUDIO_FORMAT_IBS,
                         },
                         num_in_fmts,
                     )
-                    for fset in in_fmt_sets:
+                    for fidx, fset in enumerate(in_fmt_sets):
+                        fmt_cfg = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_FMT_CFG, 0)
+                        if fmt_cfg == 0:
+                            ch = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_CHANNELS, 2)
+                            vb = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_VALID_BITS, fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_BIT_DEPTH, 32))
+                            st_v = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_SAMPLE_TYPE, 0)
+                            fmt_cfg = (ch & 0xFF) | ((vb & 0xFF) << 8) | ((st_v & 0xFF) << 16)
                         wdesc.input_pin_fmts.append(
                             Ipc4PinFormat(
-                                pin_index=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_INPUT_PIN_INDEX, 0),
+                                pin_index=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_INPUT_PIN_INDEX, fidx),
                                 buffer_size=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IBS, 0),
                                 audio_fmt=Ipc4AudioFormat(
                                     sampling_frequency=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_RATE, 48000),
@@ -995,7 +1166,7 @@ class TplgIpc4Parser:
                                     ch_map=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_MAP, 0xFFFFFF10),
                                     ch_cfg=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_CH_CFG, 1),
                                     interleaving_style=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_INTERLEAVING_STYLE, 0),
-                                    fmt_cfg=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_IN_FMT_CFG, 0),
+                                    fmt_cfg=fmt_cfg,
                                 ),
                             )
                         )
@@ -1005,19 +1176,28 @@ class TplgIpc4Parser:
                         {
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_RATE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_BIT_DEPTH,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_OUT_VALID_BITS,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CHANNELS,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_MAP,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_CFG,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_INTERLEAVING_STYLE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUT_FMT_CFG,
+                            SOF_TKN_CAVS_AUDIO_FORMAT_OUT_SAMPLE_TYPE,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OUTPUT_PIN_INDEX,
                             SOF_TKN_CAVS_AUDIO_FORMAT_OBS,
                         },
                         num_out_fmts,
                     )
-                    for fset in out_fmt_sets:
+                    for fidx, fset in enumerate(out_fmt_sets):
+                        fmt_cfg = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_FMT_CFG, 0)
+                        if fmt_cfg == 0:
+                            ch = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CHANNELS, 2)
+                            vb = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_VALID_BITS, fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_BIT_DEPTH, 32))
+                            st_v = fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_SAMPLE_TYPE, 0)
+                            fmt_cfg = (ch & 0xFF) | ((vb & 0xFF) << 8) | ((st_v & 0xFF) << 16)
                         wdesc.output_pin_fmts.append(
                             Ipc4PinFormat(
-                                pin_index=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUTPUT_PIN_INDEX, 0),
+                                pin_index=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUTPUT_PIN_INDEX, fidx),
                                 buffer_size=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OBS, 0),
                                 audio_fmt=Ipc4AudioFormat(
                                     sampling_frequency=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_RATE, 48000),
@@ -1025,19 +1205,17 @@ class TplgIpc4Parser:
                                     ch_map=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_MAP, 0xFFFFFF10),
                                     ch_cfg=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_CH_CFG, 1),
                                     interleaving_style=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_INTERLEAVING_STYLE, 0),
-                                    fmt_cfg=fset.get(SOF_TKN_CAVS_AUDIO_FORMAT_OUT_FMT_CFG, 0),
+                                    fmt_cfg=fmt_cfg,
                                 ),
                             )
                         )
 
-                    if wdesc.num_input_pins > 1:
-                        wdesc.input_pin_binding = _parse_token_sets_string(
-                            arrays, SOF_TKN_COMP_INPUT_PIN_BINDING_WNAME, wdesc.num_input_pins
-                        )
-                    if wdesc.num_output_pins > 1:
-                        wdesc.output_pin_binding = _parse_token_sets_string(
-                            arrays, SOF_TKN_COMP_OUTPUT_PIN_BINDING_WNAME, wdesc.num_output_pins
-                        )
+                    wdesc.input_pin_binding = _parse_token_sets_string(
+                        arrays, SOF_TKN_COMP_INPUT_PIN_BINDING_WNAME, max(1, wdesc.num_input_pins)
+                    )
+                    wdesc.output_pin_binding = _parse_token_sets_string(
+                        arrays, SOF_TKN_COMP_OUTPUT_PIN_BINDING_WNAME, max(1, wdesc.num_output_pins)
+                    )
 
                     # Assign module_id and instance_id exactly like topology_ipc4.c
                     if w_id == SND_SOC_TPLG_DAPM_PGA:
@@ -1127,10 +1305,11 @@ class TplgIpc4Parser:
                             wdesc.instance_id = instance_ids.get(SND_SOC_TPLG_DAPM_EFFECT, 0)
                             instance_ids[SND_SOC_TPLG_DAPM_EFFECT] = wdesc.instance_id + 1
 
-                    # Parse widget kcontrols
+                    # Parse widget kcontrols (keep raw orig_kcontrols untouched before testbench remapping)
                     off, w_ctls = TplgIpc4Parser._parse_widget_controls(
                         data, off, block_end, num_kctls, wdesc, tplg
                     )
+                    wdesc.orig_kcontrols = list(w_ctls)
                     if w_id == SND_SOC_TPLG_DAPM_EFFECT and wdesc.dapm_type == SND_SOC_TPLG_DAPM_BUFFER:
                         w_ctls = [c for c in w_ctls if c.ctl_type != SND_SOC_TPLG_TYPE_BYTES]
                     wdesc.kcontrols = w_ctls
@@ -1156,15 +1335,48 @@ class TplgIpc4Parser:
                         break
                     pcm_name = _cstr(data[off + 4:off + 48])
                     pcm_id = struct.unpack_from("<I", data, off + 92)[0]
+                    pb_flag, cap_flag, comp_flag = struct.unpack_from("<3I", data, off + 100)
                     pb_sname = _cstr(data[off + 692 + 4:off + 692 + 48])
-                    cap_sname = _cstr(data[off + 692 + 104 + 4:off + 692 + 104 + 48])
+                    pb_fmts, pb_rates, pb_rmin, pb_rmax, pb_cmin, pb_cmax = struct.unpack_from(
+                        "<Q5I", data, off + 692 + 48
+                    )
+                    cap_off = off + 692 + 104
+                    cap_sname = _cstr(data[cap_off + 4:cap_off + 48])
+                    cap_fmts, cap_rates, cap_rmin, cap_rmax, cap_cmin, cap_cmax = struct.unpack_from(
+                        "<Q5I", data, cap_off + 48
+                    )
                     pcm_priv_size = struct.unpack_from("<I", data, off + 908)[0]
+                    pcm_word_map: Dict[int, int] = {}
+                    if pcm_priv_size > 0 and off + 912 + pcm_priv_size <= block_end:
+                        for _at, elems in _parse_vendor_arrays(data[off + 912:off + 912 + pcm_priv_size]):
+                            for tkn, vval in elems:
+                                if isinstance(vval, int):
+                                    pcm_word_map[tkn] = int(vval)
                     off += 912 + pcm_priv_size
                     pdesc = TplgPcmDesc(
                         pcm_id=pcm_id,
                         name=pcm_name,
                         playback_stream_name=pb_sname,
                         capture_stream_name=cap_sname,
+                        playback=pb_flag,
+                        capture=cap_flag,
+                        compress=comp_flag,
+                        pb_formats=pb_fmts,
+                        pb_rates=pb_rates,
+                        pb_rate_min=pb_rmin,
+                        pb_rate_max=pb_rmax,
+                        pb_channels_min=pb_cmin,
+                        pb_channels_max=pb_cmax,
+                        cap_formats=cap_fmts,
+                        cap_rates=cap_rates,
+                        cap_rate_min=cap_rmin,
+                        cap_rate_max=cap_rmax,
+                        cap_channels_min=cap_cmin,
+                        cap_channels_max=cap_cmax,
+                        capture_compatible_d0i3=pcm_word_map.get(
+                            SOF_TKN_STREAM_CAPTURE_COMPATIBLE_D0I3, 0
+                        ),
+                        word_tokens=pcm_word_map,
                     )
                     for w in tplg.widgets:
                         if w.dapm_type in (SND_SOC_TPLG_DAPM_AIF_IN, SND_SOC_TPLG_DAPM_AIF_OUT):
@@ -1173,6 +1385,84 @@ class TplgIpc4Parser:
                             if cap_sname and w.stream_name == cap_sname:
                                 pdesc.capture_host_name = w.name
                     tplg.pcms.append(pdesc)
+
+            elif hdr_type in (SND_SOC_TPLG_TYPE_DAI_LINK, SND_SOC_TPLG_TYPE_BACKEND_LINK):
+                for _ in range(hdr_count):
+                    if off + 1656 > block_end:
+                        break
+                    link_id = struct.unpack_from("<I", data, off + 4)[0]
+                    lname = _cstr(data[off + 8:off + 52])
+                    lsname = _cstr(data[off + 52:off + 96])
+                    num_hw_cfg = struct.unpack_from("<I", data, off + 1636)[0]
+                    def_hw_id = struct.unpack_from("<I", data, off + 1640)[0]
+                    hw_cfgs: List[TplgHwConfigDesc] = []
+                    for hi in range(min(num_hw_cfg, 8)):
+                        hoff = off + 676 + hi * 120
+                        _hsz, hid, hfmt = struct.unpack_from("<3I", data, hoff)
+                        mclk, bclk, fsync, slots, swidth = struct.unpack_from("<5I", data, hoff + 20)
+                        hw_cfgs.append(
+                            TplgHwConfigDesc(
+                                config_id=hid,
+                                fmt=hfmt,
+                                mclk_rate=mclk,
+                                bclk_rate=bclk,
+                                fsync_rate=fsync,
+                                tdm_slots=slots,
+                                tdm_slot_width=swidth,
+                            )
+                        )
+                    lpriv_sz = struct.unpack_from("<I", data, off + 1652)[0]
+                    l_wmap: Dict[int, int] = {}
+                    l_smap: Dict[int, str] = {}
+                    if lpriv_sz > 0 and off + 1656 + lpriv_sz <= block_end:
+                        for at, elems in _parse_vendor_arrays(data[off + 1656:off + 1656 + lpriv_sz]):
+                            if at == SND_SOC_TPLG_TUPLE_TYPE_STRING:
+                                for tkn, sval in elems:
+                                    l_smap[tkn] = str(sval)
+                            elif at != SND_SOC_TPLG_TUPLE_TYPE_UUID:
+                                for tkn, vval in elems:
+                                    l_wmap[tkn] = int(vval)
+                    off += 1656 + lpriv_sz
+                    tplg.links.append(
+                        TplgLinkDesc(
+                            link_id=link_id,
+                            name=lname,
+                            stream_name=lsname,
+                            default_hw_config_id=def_hw_id,
+                            hw_configs=hw_cfgs,
+                            word_tokens=l_wmap,
+                            str_tokens=l_smap,
+                        )
+                    )
+
+            elif hdr_type == SND_SOC_TPLG_TYPE_DAI:
+                for _ in range(hdr_count):
+                    if off + 280 > block_end:
+                        break
+                    dname = _cstr(data[off + 4:off + 48])
+                    dai_id, pb_f, cap_f = struct.unpack_from("<3I", data, off + 48)
+                    dpriv_sz = struct.unpack_from("<I", data, off + 276)[0]
+                    d_wmap: Dict[int, int] = {}
+                    d_smap: Dict[int, str] = {}
+                    if dpriv_sz > 0 and off + 280 + dpriv_sz <= block_end:
+                        for at, elems in _parse_vendor_arrays(data[off + 280:off + 280 + dpriv_sz]):
+                            if at == SND_SOC_TPLG_TUPLE_TYPE_STRING:
+                                for tkn, sval in elems:
+                                    d_smap[tkn] = str(sval)
+                            elif at != SND_SOC_TPLG_TUPLE_TYPE_UUID:
+                                for tkn, vval in elems:
+                                    d_wmap[tkn] = int(vval)
+                    off += 280 + dpriv_sz
+                    tplg.dais.append(
+                        TplgDaiDesc(
+                            dai_id=dai_id,
+                            name=dname,
+                            playback=pb_f,
+                            capture=cap_f,
+                            word_tokens=d_wmap,
+                            str_tokens=d_smap,
+                        )
+                    )
 
             off = block_end
 
@@ -1217,17 +1507,20 @@ class TplgIpc4Parser:
                     break
                 idx = num_mixers
                 num_mixers += 1
-                max_val = struct.unpack_from("<i", data, off + 212)[0]
-                num_ch = struct.unpack_from("<i", data, off + 224)[0]
+                min_val, max_val, _pmax, invert_val, num_ch = struct.unpack_from("<5i", data, off + 208)
                 cpriv_sz = struct.unpack_from("<I", data, off + 356)[0]
                 scale_min, scale_step, scale_mute = struct.unpack_from("<iII", data, off + 76)
                 off += 360 + cpriv_sz
-                if wdesc is not None and ops_info in (
-                    SND_SOC_TPLG_CTL_VOLSW,
-                    SND_SOC_TPLG_CTL_VOLSW_SX,
-                    SND_SOC_TPLG_CTL_VOLSW_XR_SX,
-                ):
-                    vol_tbl = build_volume_table(max_val, scale_min, scale_step, scale_mute)
+                if wdesc is not None:
+                    vol_tbl = (
+                        build_volume_table(max_val, scale_min, scale_step, scale_mute)
+                        if ops_info in (
+                            SND_SOC_TPLG_CTL_VOLSW,
+                            SND_SOC_TPLG_CTL_VOLSW_SX,
+                            SND_SOC_TPLG_CTL_VOLSW_XR_SX,
+                        )
+                        else []
+                    )
                     kctl = TplgKcontrolDesc(
                         name=cname,
                         ctl_type=ctype,
@@ -1237,7 +1530,9 @@ class TplgIpc4Parser:
                         instance_id=wdesc.instance_id,
                         widget_name=wdesc.name,
                         pipeline_id=wdesc.pipeline_id,
+                        min_val=min_val,
                         max_val=max_val,
+                        invert=invert_val,
                         num_channels=max(1, num_ch),
                         scale_min=scale_min,
                         scale_step=scale_step,
@@ -1291,27 +1586,32 @@ class TplgIpc4Parser:
                 cpriv_sz = struct.unpack_from("<I", data, off + 236)[0]
                 priv_data = data[off + 240:off + 240 + cpriv_sz]
                 off += 240 + cpriv_sz
-                if wdesc is not None and len(priv_data) >= 32:
-                    abi_magic, abi_type, abi_size, _abi_ver = struct.unpack_from(
-                        "<4I", priv_data, 0
-                    )
-                    if 32 + abi_size <= len(priv_data):
-                        kctl = TplgKcontrolDesc(
-                            name=cname,
-                            ctl_type=ctype,
-                            ops_info=ops_info,
-                            index=idx,
-                            module_id=wdesc.module_id,
-                            instance_id=wdesc.instance_id,
-                            widget_name=wdesc.name,
-                            pipeline_id=wdesc.pipeline_id,
-                            abi_magic=abi_magic,
-                            abi_type=abi_type,
-                            abi_size=abi_size,
-                            abi_data=priv_data[32:32 + abi_size],
+                if wdesc is not None:
+                    abi_magic, abi_type, abi_size, _abi_ver = (0, 0, 0, 0)
+                    abi_payload = b""
+                    if len(priv_data) >= 32:
+                        abi_magic, abi_type, abi_size, _abi_ver = struct.unpack_from(
+                            "<4I", priv_data, 0
                         )
-                        ctls.append(kctl)
-                        tplg.kcontrols.append(kctl)
+                        if 32 + abi_size <= len(priv_data):
+                            abi_payload = priv_data[32:32 + abi_size]
+                    kctl = TplgKcontrolDesc(
+                        name=cname,
+                        ctl_type=ctype,
+                        ops_info=ops_info,
+                        index=idx,
+                        module_id=wdesc.module_id,
+                        instance_id=wdesc.instance_id,
+                        widget_name=wdesc.name,
+                        pipeline_id=wdesc.pipeline_id,
+                        abi_magic=abi_magic,
+                        abi_type=abi_type,
+                        abi_size=abi_size,
+                        abi_data=abi_payload,
+                        raw_priv_data=priv_data,
+                    )
+                    ctls.append(kctl)
+                    tplg.kcontrols.append(kctl)
             else:
                 break
 

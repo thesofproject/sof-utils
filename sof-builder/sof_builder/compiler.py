@@ -426,7 +426,32 @@ class TopologyCompiler:
                 return c
         return "alsatplg"
 
-    def _ensure_abi_conf(self) -> str:
+    @staticmethod
+    def _format_abi_conf_from_bytes_str(bytes_str: str) -> str:
+        cleaned = ",".join(part.strip() for part in (bytes_str or "").split(",") if part.strip())
+        return (
+            "Object.Base.manifest.1 {\n"
+            "\tname \"sof_manifest\"\n"
+            "\tObject.Base.data.1 {\n"
+            "\t\tname \"SOF ABI\"\n"
+            f"\t\tbytes\t\"{cleaned}\"\n"
+            "\t}\n"
+            "}\n"
+        )
+
+    def _ensure_abi_conf(self, vm: Optional[GraphViewModel] = None) -> str:
+        # Preserve binary SOF ABI bytes when recompiling a decoded or versioned GraphViewModel
+        if vm is not None and vm.root_config is not None:
+            manifest_node = vm.root_config.get_child("Object.Base.manifest")
+            if manifest_node is not None:
+                bytes_str = str(manifest_node.get_scalar("sof_abi_bytes", "") or "").strip()
+                if bytes_str:
+                    os.makedirs(self.build_dir, exist_ok=True)
+                    bin_abi_path = os.path.join(self.build_dir, "abi_binary.conf")
+                    with open(bin_abi_path, "w", encoding="utf-8") as f:
+                        f.write(self._format_abi_conf_from_bytes_str(bytes_str))
+                    return bin_abi_path
+
         abi_path = os.path.join(self.build_dir, "abi.conf")
         if os.path.isfile(abi_path):
             return abi_path
@@ -435,10 +460,10 @@ class TopologyCompiler:
         sof_root, _ = resolve_sof_and_workspace_roots(self.topology2_root)
         tplg_repo_root = os.path.abspath(os.path.join(self.topology2_root, ".."))
         abi_source = ""
-        if sof_root and os.path.isdir(os.path.join(sof_root, "src")):
-            abi_source = sof_root
-        elif os.path.isfile(os.path.join(tplg_repo_root, "include", "kernel", "abi.h")):
+        if os.path.isfile(os.path.join(tplg_repo_root, "include", "kernel", "abi.h")):
             abi_source = tplg_repo_root
+        elif sof_root and os.path.isdir(os.path.join(sof_root, "src")):
+            abi_source = sof_root
 
         if os.path.isfile(get_abi) and abi_source:
             try:
@@ -464,10 +489,12 @@ class TopologyCompiler:
         self,
         vm: GraphViewModel,
         extra_defines: str = "",
+        prefer_full_topology: bool = False,
+        output_tplg_path: Optional[str] = None,
     ) -> CompileResult:
         """Serialize vm to .conf, prepend abi.conf, and compile to .tplg with alsatplg -p."""
         os.makedirs(self.build_dir, exist_ok=True)
-        abi_path = self._ensure_abi_conf()
+        abi_path = self._ensure_abi_conf(vm)
         with open(abi_path, "r", encoding="utf-8") as f:
             abi_text = f.read()
 
@@ -477,13 +504,14 @@ class TopologyCompiler:
             target_platform=self.target_platform,
             target_harness=self.target_harness,
             extra_platform_conf=self.extra_platform_conf,
+            prefer_full_topology=prefer_full_topology,
         )
         if extra_defines.strip():
             defines_str = f"{defines_str},{extra_defines.strip()}" if defines_str else extra_defines.strip()
 
         safe_name = re.sub(r"[^A-Za-z0-9_\-]", "_", vm.title) or "custom_topology"
         conf_path = os.path.join(self.build_dir, f"{safe_name}.conf")
-        tplg_path = os.path.join(self.build_dir, f"{safe_name}.tplg")
+        tplg_path = os.path.abspath(output_tplg_path) if output_tplg_path else os.path.join(self.build_dir, f"{safe_name}.tplg")
 
         with open(conf_path, "w", encoding="utf-8") as f:
             f.write(abi_text + "\n" + body_text)

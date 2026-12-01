@@ -256,6 +256,7 @@ def generate_compilable_conf(
     target_platform: str = "mtl",
     target_harness: str = "hda_analog",
     extra_platform_conf: str = "",
+    prefer_full_topology: bool = False,
 ) -> Tuple[str, str, List[int]]:
     """Generate a compilable Topology2 .conf string for the current GraphViewModel.
 
@@ -273,6 +274,12 @@ def generate_compilable_conf(
             topology2_root,
             target_platform=target_platform,
             extra_platform_conf=extra_platform_conf,
+        )
+    if prefer_full_topology and vm.view_kind == "topology":
+        return _generate_full_topology_conf(
+            vm,
+            topology2_root,
+            target_platform=target_platform,
         )
     return _generate_standalone_harness_conf(
         vm,
@@ -867,5 +874,432 @@ Object.Base.route [
 ]
 """
 
-    conf_text, _, _ = generate_compilable_conf(vm, topology2_root)
+    conf_text, _, _ = generate_compilable_conf(
+        vm, topology2_root, prefer_full_topology=(vm.view_kind == "topology")
+    )
     return conf_text
+
+
+def _fmt_conf_scalar(val: str) -> str:
+    v = str(val).strip()
+    if v.startswith('"') or v.startswith("'") or v.startswith("$") or v.lstrip("-").isdigit() or v.startswith("0x"):
+        return v
+    if v.lower() in ("true", "false"):
+        return v.lower()
+    return f'"{v}"'
+
+
+def _infer_node_type_macro(wclass: str, copier_type: str, direction: str) -> str:
+    is_cap = direction.lower() == "capture"
+    if wclass == "host-copier":
+        return "$HDA_HOST_INPUT_CLASS" if is_cap else "$HDA_HOST_OUTPUT_CLASS"
+    ct = copier_type.upper()
+    if ct == "DMIC":
+        return "$DMIC_LINK_INPUT_CLASS"
+    if ct in ("SSP", "I2S"):
+        return "$I2S_LINK_INPUT_CLASS" if is_cap else "$I2S_LINK_OUTPUT_CLASS"
+    if ct == "ALH":
+        return "$ALH_UAOL_STREAM_LINK_INPUT_CLASS" if is_cap else "$ALH_UAOL_STREAM_LINK_OUTPUT_CLASS"
+    return "$HDA_LINK_INPUT_CLASS" if is_cap else "$HDA_LINK_OUTPUT_CLASS"
+
+
+def _serialize_audio_format_block(node: GraphNode, cfg_key: str, indent: int = 1) -> str:
+    fmt_node = node.config.get_child(cfg_key)
+    if fmt_node is None or not fmt_node.children:
+        return ""
+    pad = "\t" * indent
+    lines = [f"{pad}{cfg_key} [\n"]
+    for item in fmt_node.children:
+        if item.node_type != "object":
+            continue
+        lines.append(f"{pad}\t{{\n")
+        for sc in item.children:
+            if sc.node_type == "scalar" and str(sc.value) != "":
+                lines.append(f"{pad}\t\t{sc.key}\t{_fmt_conf_scalar(str(sc.value))}\n")
+        lines.append(f"{pad}\t}}\n")
+    lines.append(f"{pad}]\n")
+    return "".join(lines)
+
+
+def _serialize_widget_controls(node: GraphNode, vm: GraphViewModel, topology2_root: str, indent: int = 1) -> str:
+    pad = "\t" * indent
+    blocks: List[str] = []
+    # Prefer attached Control GraphNodes (which reflect live edits), falling back to node.config Object.Control
+    ctl_nodes = [
+        c for c in vm.nodes.values()
+        if c.parent_node_id == node.id and c.class_category == "Control"
+    ]
+    if not ctl_nodes:
+        ctrl_grp = node.config.get_child("Object.Control")
+        if ctrl_grp is None:
+            return ""
+        for ch in ctrl_grp.children:
+            ctype = ch.key.split(".", 1)[0]
+            cinst = ch.key.split(".", 1)[1] if "." in ch.key else "1"
+            blocks.append(_serialize_single_ctrl_cfg(ctype, cinst, ch, node.class_name, topology2_root, indent))
+        return "".join(blocks)
+
+    for cnode in ctl_nodes:
+        blocks.append(
+            _serialize_single_ctrl_cfg(
+                cnode.class_name, cnode.instance_id, cnode.config, node.class_name, topology2_root, indent
+            )
+        )
+    return "".join(blocks)
+
+
+def _serialize_single_ctrl_cfg(
+    ctype: str,
+    cinst: str,
+    ctrl_cfg: ConfigNode,
+    parent_wclass: str,
+    topology2_root: str,
+    indent: int,
+) -> str:
+    pad = "\t" * indent
+    lines = [f'{pad}Object.Control.{ctype}."{cinst}" {{\n']
+    cname = str(ctrl_cfg.get_scalar("name", "")).strip()
+    if cname:
+        lines.append(f"{pad}\tname\t'{cname}'\n")
+    pfile = _resolve_bytes_param_include(str(ctrl_cfg.get_scalar("included_param_file", "")), parent_wclass, topology2_root)
+    if ctype == "bytes":
+        max_v = str(ctrl_cfg.get_scalar("max", "")).strip()
+        if max_v.isdigit():
+            lines.append(f"{pad}\tmax\t{max_v}\n")
+        if pfile:
+            lines.append(f"{pad}\t<{pfile}>\n")
+        else:
+            bhex = str(ctrl_cfg.get_scalar("bytes_hex", "")).strip()
+            if bhex:
+                lines.append(f'{pad}\tObject.Base.data."1" {{\n{pad}\t\tbytes\t"{bhex}"\n{pad}\t}}\n')
+    elif ctype == "mixer":
+        min_v = str(ctrl_cfg.get_scalar("min", "")).strip()
+        max_v = str(ctrl_cfg.get_scalar("max", "")).strip()
+        inv_v = str(ctrl_cfg.get_scalar("invert", "")).strip().lower()
+        if min_v.lstrip("-").isdigit():
+            lines.append(f"{pad}\tmin\t{min_v}\n")
+        if max_v.lstrip("-").isdigit():
+            lines.append(f"{pad}\tmax\t{max_v}\n")
+        if inv_v in ("true", "1"):
+            lines.append(f"{pad}\tinvert\ttrue\n")
+        tlv = ctrl_cfg.get_child("Object.Base.tlv.scale")
+        if tlv is not None:
+            lines.append(f'{pad}\tObject.Base.tlv.scale {{\n')
+            for tk in ("min", "step", "mute"):
+                tv = str(tlv.get_scalar(tk, "")).strip()
+                if tv:
+                    lines.append(f"{pad}\t\t{tk}\t{tv}\n")
+            lines.append(f"{pad}\t}}\n")
+    elif ctype == "enum":
+        opts_raw = str(ctrl_cfg.get_scalar("enum_options", "")).strip()
+        opts = [o.strip() for o in opts_raw.split(",") if o.strip()]
+        vals_s = "\n".join(f'{pad}\t\t\t"{o}"' for o in opts)
+        if opts:
+            lines.append(
+                f'{pad}\tObject.Base.text."1" {{\n'
+                f'{pad}\t\tname\t"enum_{cinst}"\n'
+                f'{pad}\t\t!values [\n{vals_s}\n{pad}\t\t]\n'
+                f'{pad}\t}}\n'
+            )
+    lines.append(f"{pad}}}\n")
+    return "".join(lines)
+
+
+def _generate_full_topology_conf(
+    vm: GraphViewModel,
+    topology2_root: str,
+    target_platform: str = "mtl",
+) -> Tuple[str, str, List[int]]:
+    """Serialize a multi-pipeline GraphViewModel (e.g. from a .tplg binary) to compilable Topology2 .conf."""
+    base_includes = [
+        "include/common/vendor-token.conf",
+        "include/common/tokens.conf",
+        "include/common/virtual.conf",
+        "include/common/data.conf",
+        "include/common/pcm.conf",
+        "include/common/pcm_caps.conf",
+        "include/common/fe_dai.conf",
+        "include/common/route.conf",
+        "include/common/manifest.conf",
+        "include/common/common_definitions.conf",
+        "platform/intel/common_definitions.conf",
+        "include/common/input_audio_format.conf",
+        "include/common/output_audio_format.conf",
+        "include/common/input_pin_binding.conf",
+        "include/common/output_pin_binding.conf",
+        "include/common/text.conf",
+        "include/controls/mixer.conf",
+        "include/controls/bytes.conf",
+        "include/controls/enum.conf",
+        "include/components/pipeline.conf",
+        "include/components/host-copier.conf",
+        "include/components/dai-copier.conf",
+        "include/dais/hw_config_simple.conf",
+        "include/dais/hda.conf",
+        "include/dais/dmic.conf",
+        "include/dais/pdm_config.conf",
+        "include/dais/ssp.conf",
+        "include/dais/alh.conf",
+    ]
+    inc_set: List[str] = []
+    seen_inc: Set[str] = set()
+    for rel in base_includes:
+        if os.path.isfile(os.path.join(topology2_root, rel)) and rel not in seen_inc:
+            seen_inc.add(rel)
+            inc_set.append(rel)
+
+    custom_classes: Dict[str, GraphNode] = {}
+    for n in vm.nodes.values():
+        if n.class_category != "Widget" or n.class_name in ("pipeline", "virtual"):
+            continue
+        found = False
+        for sub_dir in ("include/components", "include/components/cavs"):
+            cand = f"{sub_dir}/{n.class_name}.conf"
+            if os.path.isfile(os.path.join(topology2_root, cand)):
+                if cand not in seen_inc:
+                    seen_inc.add(cand)
+                    inc_set.append(cand)
+                found = True
+                break
+        if not found and n.class_name not in custom_classes:
+            custom_classes[n.class_name] = n
+
+    inc_lines = "\n".join(f"<{rel}>" for rel in inc_set)
+
+    plat_key = (target_platform or vm.defines.get("PLATFORM", "mtl") or "mtl").strip().lower()
+    if plat_key not in ("tgl", "adl", "mtl", "lnl", "ptl", "nvl"):
+        plat_key = "mtl"
+
+    inline_class_blocks: List[str] = []
+    for cname, sample_node in sorted(custom_classes.items()):
+        uuid_v = str(sample_node.config.get_scalar("uuid", "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"))
+        wtype_v = str(sample_node.config.get_scalar("type", "effect"))
+        inline_class_blocks.append(
+            f"""Class.Widget."{cname}" {{
+\tDefineAttribute."index" {{}}
+\tDefineAttribute."instance" {{}}
+\t<include/components/widget-common.conf>
+\tattributes {{
+\t\t!constructor [
+\t\t\t"index"
+\t\t\t"instance"
+\t\t]
+\t\tunique "instance"
+\t}}
+\ttype "{wtype_v}"
+\tuuid "{uuid_v}"
+}}"""
+        )
+    inline_cls_txt = ("\n\n" + "\n\n".join(inline_class_blocks)) if inline_class_blocks else ""
+
+    pipe_container_cls = ""
+    if os.path.isfile(os.path.join(topology2_root, "include/pipelines/pipeline-common.conf")):
+        pipe_container_cls = """
+Class.Pipeline."tplg-container" {
+\t<include/pipelines/pipeline-common.conf>
+\tattributes {
+\t\t!constructor [
+\t\t\t"index"
+\t\t]
+\t\tunique "instance"
+\t}
+\tdirection "playback"
+}"""
+
+    # Group pipeline scheduler + widgets inside Object.Pipeline."tplg-container" per pipeline_id
+    # so identical widget instance numbers (e.g. gain.1 vs gain.2) stay namespaced per pipeline.
+    widgets_by_pid: Dict[int, List[GraphNode]] = {}
+    for nid, n in sorted(vm.nodes.items(), key=lambda kv: (kv[1].pipeline_id or 0, kv[0])):
+        if n.class_category != "Widget" or n.class_name in ("pipeline", "virtual"):
+            continue
+        pid = n.pipeline_id if n.pipeline_id is not None else 0
+        widgets_by_pid.setdefault(pid, []).append(n)
+
+    all_pids = sorted(set(vm.containers.keys()) | set(widgets_by_pid.keys()))
+    pipeline_entries: List[str] = []
+    for pid in all_pids:
+        cont = vm.containers.get(pid)
+        pdir_c = cont.direction if cont else "playback"
+        p_entry_lines = [
+            "\t{",
+            f"\t\tindex\t{pid}",
+            f'\t\tdirection\t"{pdir_c}"',
+        ]
+        sched_lines = ['\t\tObject.Widget.pipeline."1" {', f"\t\t\tindex\t{pid}"]
+        if cont is not None:
+            for pk in ("priority", "lp_mode", "core_id", "period", "time_domain", "dynamic_pipeline"):
+                pv = str(cont.config.get_scalar(pk, "")).strip()
+                if pv != "":
+                    sched_lines.append(f"\t\t\t{pk}\t{_fmt_conf_scalar(pv)}")
+        sched_lines.append("\t\t}")
+        p_entry_lines.append("\n".join(sched_lines))
+
+        for n in widgets_by_pid.get(pid, []):
+            wclass = n.class_name
+            inst_hdr = n.instance_id
+            if wclass in ("host-copier", "dai-copier", "alh-dai-copier", "alh-copier"):
+                inst_hdr = n.id
+            wlines = [f'\t\tObject.Widget.{wclass}."{inst_hdr}" {{', f"\t\t\tindex\t{pid}"]
+
+            cdef = n.class_def
+            skip_keys = {
+                "index",
+                "instance",
+                "direction",
+                "included_param_file",
+                "included_conf",
+                "enum_options",
+                "value",
+                "bytes_hex",
+                "num_input_pins",
+                "num_output_pins",
+                "num_input_audio_formats",
+                "num_output_audio_formats",
+            }
+            if cdef is not None:
+                for aname, adef in cdef.attributes.items():
+                    if adef.is_immutable:
+                        skip_keys.add(aname)
+                # Emit uuid when mandatory or not marked immutable and missing a class default
+                if "uuid" in skip_keys or (
+                    not (cdef.attributes.get("uuid") and cdef.attributes["uuid"].is_mandatory)
+                    and cdef.defaults.get("uuid")
+                ):
+                    skip_keys.add("uuid")
+                if "type" in skip_keys or cdef.defaults.get("type"):
+                    skip_keys.add("type")
+            else:
+                skip_keys.update({"uuid", "type"})
+
+            wdir = str(n.config.get_scalar("direction", pdir_c))
+            ctype_dai = str(n.config.get_scalar("copier_type", n.config.get_scalar("dai_type", "HDA")))
+            if wclass in ("host-copier", "dai-copier", "alh-dai-copier", "alh-copier"):
+                if str(n.config.get_scalar("node_type", "")).strip() == "":
+                    n.config.set_scalar("node_type", _infer_node_type_macro(wclass, ctype_dai, wdir), origin="instance")
+            if wclass == "host-copier":
+                pcm_id_v = str(n.config.get_scalar("pcm_id", "")).strip() or (n.instance_id if n.instance_id.isdigit() else "0")
+                wlines.append(f"\t\t\tpcm_id\t{pcm_id_v}")
+                wlines.append(f"\t\t\tdirection\t{_fmt_conf_scalar(wdir)}")
+                skip_keys.update({"pcm_id", "direction"})
+            elif wclass in ("dai-copier", "alh-dai-copier", "alh-copier"):
+                sname_v = str(n.config.get_scalar("stream_name", "")).strip() or n.instance_id
+                wlines.append(f"\t\t\tcopier_type\t{_fmt_conf_scalar(ctype_dai)}")
+                wlines.append(f"\t\t\tstream_name\t{_fmt_conf_scalar(sname_v)}")
+                wlines.append(f"\t\t\tdirection\t{_fmt_conf_scalar(wdir)}")
+                skip_keys.update({"copier_type", "stream_name", "direction"})
+
+            for pk in ("num_input_pins", "num_output_pins", "num_input_audio_formats", "num_output_audio_formats"):
+                pv = str(n.config.get_scalar(pk, "")).strip()
+                if pv != "":
+                    wlines.append(f"\t\t\t{pk}\t{pv}")
+
+            for sc in n.config.children:
+                if sc.node_type != "scalar" or sc.origin != "instance":
+                    continue
+                if sc.key in skip_keys or str(sc.value) == "":
+                    continue
+                if sc.key in ("index", "instance"):
+                    continue
+                wlines.append(f"\t\t\t{sc.key}\t{_fmt_conf_scalar(str(sc.value))}")
+
+            for ch in n.config.children:
+                if ch.key.startswith("Object.Base.input_pin_binding.") or ch.key.startswith("Object.Base.output_pin_binding."):
+                    wlines.append(serialize_config_node(ch, indent=3).rstrip("\n"))
+
+            in_fmt_txt = _serialize_audio_format_block(n, "Object.Base.input_audio_format", indent=3)
+            if in_fmt_txt:
+                wlines.append(in_fmt_txt.rstrip("\n"))
+            out_fmt_txt = _serialize_audio_format_block(n, "Object.Base.output_audio_format", indent=3)
+            if out_fmt_txt:
+                wlines.append(out_fmt_txt.rstrip("\n"))
+
+            ctl_txt = _serialize_widget_controls(n, vm, topology2_root, indent=3)
+            if ctl_txt:
+                wlines.append(ctl_txt.rstrip("\n"))
+
+            wlines.append("\t\t}")
+            p_entry_lines.append("\n".join(wlines))
+
+        p_entry_lines.append("\t}")
+        pipeline_entries.append("\n".join(p_entry_lines))
+
+    pipelines_section = 'Object.Pipeline."tplg-container" [\n' + "\n".join(pipeline_entries) + "\n]"
+
+    # Routes
+    route_lines: List[str] = []
+    for e in vm.edges:
+        u = vm.nodes.get(e.source_node)
+        v = vm.nodes.get(e.sink_node)
+        if not u or not v or u.class_category in ("Control", "TestbenchIO") or v.class_category in ("Control", "TestbenchIO"):
+            continue
+        route_lines.append(f'\t{{\n\t\tsource\t"{u.id}"\n\t\tsink\t"{v.id}"\n\t}}')
+
+    # PCMs
+    pcm_blocks: List[str] = []
+    for ch in vm.root_config.children:
+        if ch.key.startswith("Object.PCM.pcm."):
+            pid_s = str(ch.get_scalar("id", "0"))
+            pname_s = str(ch.get_scalar("name", f"PCM {pid_s}"))
+            pdir_s = str(ch.get_scalar("direction", "playback"))
+            plines = [
+                f'\t{{',
+                f'\t\tid\t{pid_s}',
+                f'\t\tname\t{_fmt_conf_scalar(pname_s)}',
+                f'\t\tdirection\t{_fmt_conf_scalar(pdir_s)}',
+                f'\t\tObject.Base.fe_dai."1" {{\n\t\t\tname\t{_fmt_conf_scalar(pname_s)}\n\t\t}}',
+            ]
+            d0i3 = str(ch.get_scalar("capture_compatible_d0i3", "")).strip().lower()
+            if d0i3 in ("true", "1"):
+                plines.append("\t\tcapture_compatible_d0i3\ttrue")
+            for sub in ch.children:
+                if sub.key.startswith("Object.PCM.pcm_caps."):
+                    cap_s = str(sub.get_scalar("name", pname_s))
+                    fmts_s = str(sub.get_scalar("formats", "S16_LE,S32_LE"))
+                    rates_s = str(sub.get_scalar("rates", "48000"))
+                    cmin_s = str(sub.get_scalar("channels_min", "2"))
+                    cmax_s = str(sub.get_scalar("channels_max", "2"))
+                    cdir = "capture" if "capture" in sub.key else "playback"
+                    plines.append(
+                        f'\t\tObject.PCM.pcm_caps."{cdir}" {{\n'
+                        f'\t\t\tdirection\t"{cdir}"\n'
+                        f'\t\t\tname\t"{cap_s}"\n'
+                        f'\t\t\tformats\t"{fmts_s}"\n'
+                        f'\t\t\trates\t"{rates_s}"\n'
+                        f'\t\t\tchannels_min\t{cmin_s}\n'
+                        f'\t\t\tchannels_max\t{cmax_s}\n'
+                        f'\t\t}}'
+                    )
+            plines.append("\t}")
+            pcm_blocks.append("\n".join(plines))
+
+    pcm_section = f"\nObject.PCM.pcm [\n" + "\n".join(pcm_blocks) + "\n]\n" if pcm_blocks else ""
+    route_section = f"\nObject.Base.route [\n" + "\n".join(route_lines) + "\n]\n" if route_lines else ""
+
+    conf_text = f"""<searchdir:include>
+<searchdir:include/common>
+<searchdir:include/components>
+<searchdir:include/controls>
+<searchdir:include/dais>
+<searchdir:include/pipelines>
+<searchdir:include/pipelines/cavs>
+<searchdir:platform>
+<searchdir:platform/intel>
+
+{inc_lines}
+
+Define {{
+\tPLATFORM\t"{plat_key}"
+}}
+
+IncludeByKey.PLATFORM {{
+\t"tgl"\t"platform/intel/tgl.conf"
+\t"adl"\t"platform/intel/tgl.conf"
+\t"mtl"\t"platform/intel/mtl.conf"
+\t"lnl"\t"platform/intel/lnl.conf"
+\t"ptl"\t"platform/intel/ptl.conf"
+\t"nvl"\t"platform/intel/ptl.conf"
+}}{pipe_container_cls}{inline_cls_txt}
+
+""" + pipelines_section + route_section + pcm_section
+
+    return (conf_text, f"PLATFORM={plat_key}", _extract_active_pipeline_ids(vm))
