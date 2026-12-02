@@ -44,6 +44,50 @@ class LookupTest(unittest.TestCase):
         self.assertEqual(dc.format_platform_did(0x1022, 0x15E2), "#1022:15e2")
 
 
+class ParseInfoTest(unittest.TestCase):
+    """sof_cdev_info platform string -> snapshot clock, as sent by sof_remote_server."""
+
+    def setUp(self):
+        dc.set_override_hz(0)
+        os.environ.pop(dc.ENV_OVERRIDE, None)
+
+    @staticmethod
+    def _parse(platform: bytes):
+        import struct
+        import backend
+
+        raw = struct.pack("<IIIIIIIIHHHHI32s64s", 1, 1, 7, 1, 1, 5, 1, 4096,
+                          2, 0, 0, 0, 6, platform, b"sof.ri")
+        snap = backend.TelemetrySnapshot()
+        backend.TelemetryParser().parse_cdev_info_into(raw, snap)
+        return snap
+
+    def test_did_suffix(self):
+        snap = self._parse(b"sof-nvl-s (0000:00:1f.3) #6e50")
+        self.assertEqual(snap.platform, "sof-nvl-s (0000:00:1f.3)")
+        self.assertEqual((snap.pci_did, snap.dsp_clock_hz, snap.dsp_clock_source),
+                         ("8086:6e50", 438_857_000, dc.SRC_PCI_DID))
+
+    def test_name_fallback_without_did(self):
+        snap = self._parse(b"sof-ptl (0000:00:1f.3)")
+        self.assertEqual((snap.dsp_clock_hz, snap.dsp_clock_source), (442_368_000, dc.SRC_NAME))
+
+    def test_unknown_is_default(self):
+        snap = self._parse(b"local-sof")
+        self.assertEqual((snap.dsp_clock_hz, snap.dsp_clock_source),
+                         (dc.DEFAULT_DSP_CLOCK_HZ, dc.SRC_DEFAULT))
+
+    def test_driver_name_reaches_lookup(self):
+        # Local non-PCI fallback platform "<driver> (local)" must resolve by name
+        snap = self._parse(b"sof-mt8195 (local)")
+        self.assertEqual((snap.dsp_clock_hz, snap.dsp_clock_source), (720_000_000, dc.SRC_NAME))
+
+    def test_append_truncates_name(self):
+        out = dc.append_platform_did("sof-nvl-s (0000:00:1f.3) extra-long-name", 0x8086, 0x6E50)
+        self.assertEqual(len(out), 31)
+        self.assertTrue(out.endswith(" #6e50"))
+
+
 class KconfigConsistencyTest(unittest.TestCase):
     """Compare the table against Zephyr Kconfig defaults (skipped w/o a tree)."""
 

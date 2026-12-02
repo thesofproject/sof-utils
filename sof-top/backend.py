@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import dsp_clocks
+
 # -----------------------------------------------------------------------------
 # Protocol & IOCTL Constants matching sof_remote_proto.h
 # -----------------------------------------------------------------------------
@@ -497,7 +499,9 @@ class TelemetrySnapshot:
     pm_runtime_active: bool = False
     num_cores: int = 2
     enabled_cores_mask: int = 1
-    dsp_clock_hz: int = 400_000_000
+    dsp_clock_hz: int = dsp_clocks.DEFAULT_DSP_CLOCK_HZ
+    dsp_clock_source: str = dsp_clocks.SRC_DEFAULT  # dsp_clocks.SRC_*
+    pci_did: str = ""  # "VVVV:DDDD" when reported by the host
     active_pcm_streams: int = 0
     wire_bytes: int = 0
     raw_bytes: int = 0
@@ -639,7 +643,12 @@ class TelemetryParser:
         snap.num_cores = max(1, min(8, num_cores))
         snap.enabled_cores_mask = enabled_cores_mask
         snap.fw_version = f"{ver_maj}.{ver_min}.{ver_mic}.{ver_bld}"
-        snap.platform = plat_bytes.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        plat_raw = plat_bytes.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        snap.platform, did = dsp_clocks.split_platform_did(plat_raw)
+        snap.pci_did = f"{did[0]:04x}:{did[1]:04x}" if did else ""
+        clk = dsp_clocks.lookup_dsp_clock_hz(did, snap.platform)
+        snap.dsp_clock_hz = clk.hz
+        snap.dsp_clock_source = clk.source
         snap.fw_filename = fw_bytes.split(b"\x00", 1)[0].decode("ascii", errors="replace")
 
         off = 140
@@ -2345,6 +2354,15 @@ def _discover_debugfs_sof() -> Tuple[Optional[str], bool]:
     return None, perm_denied
 
 
+def _read_pci_id(dev_path: str, attr: str) -> int:
+    """Read a PCI sysfs ID attribute such as 'vendor' / 'device' (0 on error)."""
+    try:
+        with open(os.path.join(dev_path, attr), "r", encoding="ascii") as f:
+            return int(f.read().strip(), 16)
+    except (OSError, ValueError):
+        return 0
+
+
 def _discover_sof_pci_and_card() -> dict:
     """Read-only SysFS discovery of local SOF PCI/platform device & ALSA sound card."""
     info = {
@@ -2353,6 +2371,8 @@ def _discover_sof_pci_and_card() -> dict:
         "driver": "",
         "card_index": -1,
         "card_dev_path": "",
+        "pci_vendor": 0,
+        "pci_device": 0,
         "hw_ip_version": 4,
         "num_cores": 4,
         "platform": "",
@@ -2377,6 +2397,8 @@ def _discover_sof_pci_and_card() -> dict:
             info["bdf"] = bdf
             info["pci_path"] = dev_path
             info["driver"] = drv
+            info["pci_vendor"] = _read_pci_id(dev_path, "vendor")
+            info["pci_device"] = _read_pci_id(dev_path, "device")
             if "ptl" in drv or "wcl" in drv or "nvl" in drv:
                 info["hw_ip_version"] = 6
                 info["num_cores"] = 5
@@ -2709,8 +2731,15 @@ class _LocalSysfsDebugfsReader:
         platform = self.hw.get("platform") or ""
         if not platform and fw_name:
             platform = f"{os.path.splitext(fw_name)[0]} (local)"
+        elif not platform and self.hw.get("driver"):
+            # Non-PCI discovery: keep the driver name so the name-based clock lookup works
+            platform = f"{self.hw['driver']} (local)"
         elif not platform:
             platform = "local-sof"
+        # Same wire format sof_remote_server uses: PCI ID marker in the platform string
+        platform = dsp_clocks.append_platform_did(
+            platform, self.hw.get("pci_vendor", 0), self.hw.get("pci_device", 0)
+        )
         fw_filename = fw_name or self.hw.get("fw_filename") or "sof.ri"
         num_cores = self.hw.get("num_cores", 4)
         hw_ip = self.hw.get("hw_ip_version", 4)

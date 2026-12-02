@@ -135,6 +135,14 @@ def format_platform_did(vendor: int, device: int) -> str:
     return f"#{vendor:04x}:{device:04x}"
 
 
+def append_platform_did(platform: str, vendor: int, device: int, maxlen: int = 31) -> str:
+    """Append the PCI ID marker to a platform string, truncating the name to fit."""
+    if not device:
+        return platform[:maxlen]
+    suffix = " " + format_platform_did(vendor, device)
+    return platform[: maxlen - len(suffix)] + suffix
+
+
 def lookup_dsp_clock_hz(
     pci_did: Optional[Tuple[int, int]] = None, platform_hint: str = ""
 ) -> DspClockInfo:
