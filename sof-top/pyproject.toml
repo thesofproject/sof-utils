@@ -41,5 +41,5 @@ Repository = "https://github.com/thesofproject/sof-utils"
 Issues = "https://github.com/thesofproject/sof-utils/issues"
 
 [tool.setuptools]
-py-modules = ["backend", "widgets_cairo"]
+py-modules = ["backend", "widgets_cairo", "dsp_clocks"]
 script-files = ["sof-top", "sof-top-cli"]
