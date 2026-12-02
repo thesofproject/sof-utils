@@ -319,6 +319,10 @@ class UserDashboardRenderer:
         num_cores = max(1, len(self.snap.cores)) if self.snap.cores else 2
         clock_mhz = self.snap.dsp_clock_hz / 1e6
         clock_khz = max(1.0, self.snap.dsp_clock_hz / 1e3)
+        # Flag clocks that are only the generic fallback, not a known value
+        clock_txt = f"{clock_mhz:.0f} MHz" + (
+            "?" if self.snap.dsp_clock_source == "default" else ""
+        )
 
         # =====================================================================
         # 1. TOP-LEFT: Moving Graph — DSP Core Utilization
@@ -332,7 +336,7 @@ class UserDashboardRenderer:
         draw_pango_text(
             widget,
             cr,
-            f"DSP CORE UTILIZATION — {self.snap.platform.upper()} ({clock_mhz:.0f} MHz | {pm_txt})",
+            f"DSP CORE UTILIZATION — {self.snap.platform.upper()} ({clock_txt} | {pm_txt})",
             lx + 10,
             ly + 6,
             "Monospace Bold 9",

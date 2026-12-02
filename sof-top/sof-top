@@ -40,6 +40,7 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gtk, Gdk, GLib, Gio, GObject
 import cairo
 
+import dsp_clocks
 from backend import (
     RemoteTcpBackend,
     LocalCdevBackend,
@@ -830,8 +831,16 @@ def main():
     )
     ap.add_argument("-i", "--interval", type=int, default=250, help="Poll interval in ms (default: 250)")
     ap.add_argument("-w", "--wake", action="store_true", help="Wake DSP on telemetry poll (TCP / CDEV only)")
+    ap.add_argument(
+        "--dsp-clock-mhz",
+        type=float,
+        default=0.0,
+        help="Override the DSP clock in MHz (default: looked up from PCI ID, else 400)",
+    )
     ap.add_argument("--render-png", default="", help="Render User Dashboard to PNG and exit")
     args = ap.parse_args()
+    if args.dsp_clock_mhz > 0:
+        dsp_clocks.set_override_hz(int(args.dsp_clock_mhz * 1e6))
 
     if args.host:
         args.initial_mode = "remote"

@@ -25,6 +25,7 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import dsp_clocks
 from backend import (
     SOF_NET_DEFAULT_PORT,
     SOF_PM_OP_BOOT_DSP,
@@ -83,7 +84,7 @@ ELEMENT_ALIASES: Dict[str, Tuple[str, ...]] = {
     "fw": ("summary.fw_filename", "summary.fw_version", "summary.fw_state", "summary.fw_state_name"),
     "fw_state": ("summary.fw_state", "summary.fw_state_name"),
     "fw_version": ("summary.fw_version",),
-    "clock": ("summary.dsp_clock_hz",),
+    "clock": ("summary.dsp_clock_hz", "summary.dsp_clock_source"),
     "power": ("summary.pm_runtime_active", "summary.dsp_power_state"),
 }
 
@@ -152,6 +153,8 @@ def snapshot_to_dict(
             "num_cores": snap.num_cores,
             "enabled_cores_mask": snap.enabled_cores_mask,
             "dsp_clock_hz": snap.dsp_clock_hz,
+            "dsp_clock_source": snap.dsp_clock_source,
+            "pci_did": snap.pci_did,
             "active_pcm_streams": snap.active_pcm_streams,
             "tel2_present": bool(snap.tel2_present),
             "pmw2_present": bool(snap.pmw2_present),
@@ -543,11 +546,15 @@ def format_text(
     if isinstance(summ, dict) and {"platform", "fw_state_name", "iso_time"}.issubset(summ.keys()):
         pm = "D0i0 ACTIVE" if summ.get("pm_runtime_active") else "D3 SLEEP"
         clk = summ.get("dsp_clock_hz", 0) / 1e6
+        if summ.get("dsp_clock_source") == "default":
+            clk_txt = f"{clk:.0f} MHz?"
+        else:
+            clk_txt = f"{clk:.0f} MHz"
         hdr = (
             f"=== SOF TELEMETRY [{summ.get('sample_index', 0)}] @ {summ.get('iso_time')} | "
             f"{summ.get('platform', 'unknown')} | {summ.get('fw_filename', '')} "
             f"v{summ.get('fw_version', '0.0.0.0')} ({summ.get('fw_state_name', '')}) | "
-            f"{pm} @ {clk:.0f} MHz ==="
+            f"{pm} @ {clk_txt} ==="
         )
         blocks.append(hdr)
 
@@ -624,6 +631,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="",
         help="Read telemetry from local host (DebugFS/SysFS read-only default, or /dev/sof-dsp0)",
     )
+    ap.add_argument(
+        "--dsp-clock-mhz",
+        type=float,
+        default=0.0,
+        help="Override the DSP clock in MHz (default: looked up from PCI ID, else 400)",
+    )
     ap.add_argument("-w", "--wake", action="store_true", help="Wake/boot DSP before sampling (TCP / CDEV only)")
     ap.add_argument("--hold-d0", action="store_true", help="Hold D0i0 runtime PM across run and release on exit")
     ap.add_argument("--no-perf", action="store_true", help="Do not send IPC4 perf measurement enable")
@@ -668,6 +681,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Keep SIGPIPE ignored (Python default) so BrokenPipeError triggers finally cleanup
 
     args = _parse_args(argv)
+    if args.dsp_clock_mhz > 0:
+        dsp_clocks.set_override_hz(int(args.dsp_clock_mhz * 1e6))
     if args.list_elements:
         print_elements_catalog()
         return 0
