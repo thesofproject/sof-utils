@@ -411,6 +411,8 @@ struct sof_pci_hw_ctx {
 	bool     found;
 	char     bdf[32];
 	char     driver[64];
+	uint32_t pci_vendor;
+	uint32_t pci_device;
 	char     resource4_path[128];
 	char     pm_control_path[128];
 	char     pm_status_path[128];
@@ -423,6 +425,23 @@ struct sof_pci_hw_ctx {
 
 static pthread_mutex_t g_hw_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sof_pci_hw_ctx g_hw_ctx;
+
+/* Read a 0xNNNN style sysfs PCI id attribute ("vendor"/"device"); 0 on error */
+static uint32_t read_pci_id_attr(const char *bdf, const char *attr)
+{
+	char path[256], buf[32];
+	FILE *f;
+	uint32_t val = 0;
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", bdf, attr);
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	if (fgets(buf, sizeof(buf), f))
+		val = (uint32_t)strtoul(buf, NULL, 16);
+	fclose(f);
+	return val;
+}
 
 static void discover_sof_pci_device(void)
 {
@@ -468,6 +487,8 @@ static void discover_sof_pci_device(void)
 		g_hw_ctx.found = true;
 		snprintf(g_hw_ctx.bdf, sizeof(g_hw_ctx.bdf), "%s", de->d_name);
 		snprintf(g_hw_ctx.driver, sizeof(g_hw_ctx.driver), "%s", base);
+		g_hw_ctx.pci_vendor = read_pci_id_attr(de->d_name, "vendor");
+		g_hw_ctx.pci_device = read_pci_id_attr(de->d_name, "device");
 		snprintf(g_hw_ctx.resource4_path, sizeof(g_hw_ctx.resource4_path),
 			 "%s", res4);
 		snprintf(g_hw_ctx.pm_control_path, sizeof(g_hw_ctx.pm_control_path),
@@ -900,6 +921,41 @@ static int read_telemetry_slot_4k(int cdev_fd, uint32_t win_flags, uint8_t *slot
 	return read_telemetry_slot_len(cdev_fd, win_flags, slot_out, 4096U);
 }
 
+/*
+ * The DSP core clock is not in telemetry, so clients look it up by PCI ID.
+ * sof_cdev_info has no spare field, so append " #DDDD" (Intel) or
+ * " #VVVV:DDDD" to the platform string, truncating the name to fit. This is
+ * needed for the native SOF_IOC_GET_INFO reply too, not only for the info
+ * synthesized from sysfs.
+ */
+static void sof_info_add_pci_id(struct sof_cdev_info *info)
+{
+	char did[16];
+	size_t did_len, plat_len;
+
+	discover_sof_pci_device();
+	if (!g_hw_ctx.found || !g_hw_ctx.pci_device)
+		return;
+
+	/* Already marked (e.g. repeated call on the same info) */
+	info->platform[sizeof(info->platform) - 1] = '\0';
+	if (strstr(info->platform, " #"))
+		return;
+
+	if (g_hw_ctx.pci_vendor == 0x8086)
+		did_len = snprintf(did, sizeof(did), " #%04x",
+				   g_hw_ctx.pci_device & 0xffff);
+	else
+		did_len = snprintf(did, sizeof(did), " #%04x:%04x",
+				   g_hw_ctx.pci_vendor & 0xffff,
+				   g_hw_ctx.pci_device & 0xffff);
+
+	plat_len = strlen(info->platform);
+	if (plat_len + did_len >= sizeof(info->platform))
+		plat_len = sizeof(info->platform) - 1 - did_len;
+	memcpy(info->platform + plat_len, did, did_len + 1);
+}
+
 static int populate_direct_cdev_info(struct sof_cdev_info *info)
 {
 	discover_sof_pci_device();
@@ -926,6 +982,7 @@ static int populate_direct_cdev_info(struct sof_cdev_info *info)
 			 short_drv, g_hw_ctx.bdf);
 		snprintf(info->fw_filename, sizeof(info->fw_filename), "sof.ri");
 	}
+	sof_info_add_pci_id(info);
 
 	for (int w = 0; w < SOF_CDEV_MAX_WINDOWS; w++) {
 		info->windows[w].win_id = (uint32_t)w;
@@ -1672,7 +1729,9 @@ static int handle_telem_snapshot(int sock, int cdev_fd, uint32_t req_id,
 	int info_rc = -1;
 	if (cdev_fd >= 0)
 		info_rc = ioctl(cdev_fd, SOF_IOC_GET_INFO, &snap->dev_info);
-	if (info_rc < 0)
+	if (info_rc == 0)
+		sof_info_add_pci_id(&snap->dev_info);
+	else
 		info_rc = populate_direct_cdev_info(&snap->dev_info);
 
 	if (info_rc < 0) {
@@ -1852,8 +1911,9 @@ static int handle_telem_snapshot(int sock, int cdev_fd, uint32_t req_id,
 		}
 
 		/* Refresh dev_info if we woke the DSP */
-		if ((req.flags & SOF_TELEM_FL_WAKE_DSP) && cdev_fd >= 0)
-			ioctl(cdev_fd, SOF_IOC_GET_INFO, &snap->dev_info);
+		if ((req.flags & SOF_TELEM_FL_WAKE_DSP) && cdev_fd >= 0 &&
+		    ioctl(cdev_fd, SOF_IOC_GET_INFO, &snap->dev_info) == 0)
+			sof_info_add_pci_id(&snap->dev_info);
 	}
 
 	if (temp_hold) {
@@ -2061,7 +2121,9 @@ static void *client_worker_fn(void *arg)
 			int st = -ENODEV;
 			if (cdev_fd >= 0)
 				st = (ioctl(cdev_fd, SOF_IOC_GET_INFO, &info) < 0) ? -errno : 0;
-			if (st < 0)
+			if (st == 0)
+				sof_info_add_pci_id(&info);
+			else
 				st = populate_direct_cdev_info(&info);
 			rc = send_reply(sock, hdr.opcode, hdr.req_id, st,
 					st == 0 ? &info : NULL,
