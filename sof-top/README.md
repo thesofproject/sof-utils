@@ -84,7 +84,22 @@ sudo ./sof-top/sof-top --local
 | `-l`, `--local [DEV]` | *(auto)* | Local read-only DebugFS/SysFS telemetry, or explicit device path (e.g. `/dev/sof-dsp0`) |
 | `-i`, `--interval MS` | `250` | Telemetry poll interval in milliseconds |
 | `-w`, `--wake` | `false` | Hold/wake DSP via PM runtime when polling telemetry (TCP / CDEV only) |
+| `--dsp-clock-mhz MHZ` | *(auto)* | Override the DSP clock used for `%`/`KCPS` (also `SOF_TOP_DSP_CLOCK_HZ` in Hz); needed for FPGA/sim targets |
 | `--render-png PATH` | *(empty)* | Render dashboard headlessly to PNG file and exit |
+
+### DSP clock lookup
+
+The DSP core clock is not part of the SOF telemetry, so `sof-top` looks up the **maximum** DSP clock
+(the Zephyr `CONFIG_XTENSA_CCOUNT_HZ` of the target) in a built-in database, [`dsp_clocks.py`](dsp_clocks.py):
+
+1. `--dsp-clock-mhz` / `SOF_TOP_DSP_CLOCK_HZ` override
+2. PCI vendor:device ID (read from sysfs locally; `sof_remote_server` appends it to the platform string as ` #DDDD`)
+3. Platform / driver name (non-PCI targets, or servers that do not report the ID)
+4. 400 MHz fallback, shown as `400 MHz?` in the UI and CLI header
+
+Actual DSP clock scaling is not tracked, so utilization may read low when the DSP runs below its maximum.
+To add a platform, add a row to `PCI_DID_CLOCKS` / `NAME_CLOCKS` with the Zephyr Kconfig file the value comes from;
+`make test` cross-checks the table against a Zephyr tree (`ZEPHYR_BASE`).
 
 ---
 

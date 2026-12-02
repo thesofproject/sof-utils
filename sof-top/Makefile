@@ -10,12 +10,15 @@ DESTDIR  ?=
 
 PY_MODS  := backend.py widgets_cairo.py dsp_clocks.py
 
-.PHONY: all check install uninstall clean
+.PHONY: all check test install uninstall clean
 
 all: check
 
 check:
 	$(PYTHON) -B -m py_compile sof-top sof-top-cli $(PY_MODS)
+
+test:
+	$(PYTHON) -I -m unittest discover -s tests
 
 install:
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
