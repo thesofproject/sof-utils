@@ -724,6 +724,172 @@ def get_editable_conf_text_for_vm(vm: GraphViewModel, topology2_root: str = "") 
     return serialize_graph_for_save(vm, topology2_root)
 
 
+def _format_manifest_metadata_comment(vm: GraphViewModel) -> str:
+    """Serialize binary manifest ABI & provenance metadata as a round-trippable comment header."""
+    kv_parts: List[str] = []
+    if vm.root_config is not None:
+        mnode = vm.root_config.get_child("Object.Base.manifest")
+        if mnode is not None:
+            for mk in (
+                "ipc_protocol",
+                "sof_abi",
+                "abi_version",
+                "tplg_version",
+                "sof_abi_bytes",
+                "version_match",
+                "source_workspace_abi",
+            ):
+                mv = str(mnode.get_scalar(mk, "") or "").strip()
+                if mv:
+                    kv_parts.append(f'{mk}="{mv}"')
+    if getattr(vm, "source_tplg", ""):
+        kv_parts.append(f'source_tplg="{vm.source_tplg}"')
+    if not kv_parts:
+        return ""
+    return "# @sof-builder-manifest: " + " ".join(kv_parts) + "\n"
+
+
+def _extract_pcm_nodes_for_export(root_cfg: ConfigNode) -> List[ConfigNode]:
+    """Return PCM ConfigNodes produced either by the binary decoder or Topology2Workspace parser."""
+    out: List[ConfigNode] = []
+    for ch in root_cfg.children:
+        if ch.key.startswith("Object.PCM.pcm.") or ch.key == "Object.PCM.pcm" or ch.key.startswith("Object.PCM.pcm "):
+            out.append(ch)
+    return out
+
+
+_DAI_CLASS_META: Dict[str, Tuple[str, str]] = {
+    "HDA": ("HDA", "include/dais/hda.conf"),
+    "DMIC": ("DMIC", "include/dais/dmic.conf"),
+    "SSP": ("SSP", "include/dais/ssp.conf"),
+    "I2S": ("SSP", "include/dais/ssp.conf"),
+    "ALH": ("ALH", "include/dais/alh.conf"),
+    "SAI": ("SAI", "include/dais/sai.conf"),
+    "UAOL": ("UAOL", "include/dais/uaol.conf"),
+}
+_CARDINAL_BCLK_VALS = {"12288000", "6144000", "3072000", "1536000", "768000", "384000", "256000", "128000"}
+
+
+def _serialize_dai_sections(
+    vm: GraphViewModel,
+    topology2_root: str,
+    seen_inc: Set[str],
+    inc_set: List[str],
+) -> Tuple[str, bool]:
+    """Serialize Object.Dai.* entries (both binary links and parsed DAI blocks) into valid .conf text."""
+    grouped: Dict[str, List[str]] = {}
+    need_cardinal_hw = False
+
+    def _add_inc(rel_p: str) -> None:
+        if rel_p and os.path.isfile(os.path.join(topology2_root, rel_p)) and rel_p not in seen_inc:
+            seen_inc.add(rel_p)
+            inc_set.append(rel_p)
+
+    for idx, ch in enumerate(vm.root_config.children):
+        if not (ch.key.startswith("Object.Dai.") or ch.key.startswith("Class.Dai.")):
+            continue
+        raw_dtype = str(ch.get_scalar("dai_type", "") or "").strip()
+        if not raw_dtype and not ch.key.startswith("Object.Dai.link."):
+            kparts = ch.key.split(".")
+            if len(kparts) >= 3:
+                raw_dtype = kparts[2].split()[0].strip("\"'")
+        cls_name, dai_inc = _DAI_CLASS_META.get(raw_dtype.upper(), ("", ""))
+        if not cls_name or not os.path.isfile(os.path.join(topology2_root, dai_inc)):
+            continue
+        _add_inc(dai_inc)
+
+        did = str(ch.get_scalar("id", str(idx)) or str(idx)).strip()
+        dname = str(ch.get_scalar("name", f"{cls_name}{did}") or f"{cls_name}{did}").strip()
+        dindex = str(ch.get_scalar("dai_index", did if did.lstrip("-").isdigit() else str(idx))).strip()
+        ddir = str(ch.get_scalar("direction", "playback") or "playback").strip()
+
+        lines: List[str] = ["\t{"]
+        if dindex.lstrip("-").isdigit() or dindex.startswith("$"):
+            lines.append(f"\t\tdai_index\t{dindex}")
+        if cls_name != "ALH" or ch.get_scalar("id") is not None:
+            if did:
+                lines.append(f"\t\tid\t{_fmt_conf_scalar(did)}")
+        if cls_name != "DMIC" and ddir:
+            lines.append(f"\t\tdirection\t{_fmt_conf_scalar(ddir)}")
+        if dname:
+            lines.append(f"\t\tname\t{_fmt_conf_scalar(dname)}")
+
+        # Satisfy mandatory attributes per DAI class (matching topology2/include/dais/*.conf)
+        if cls_name == "DMIC":
+            npdm = str(ch.get_scalar("num_pdm_active", "2") or "2").strip()
+            lines.append(f"\t\tnum_pdm_active\t{npdm}")
+            drv_v = str(ch.get_scalar("driver_version", "") or "").strip()
+            if drv_v:
+                lines.append(f"\t\tdriver_version\t{drv_v}")
+        elif cls_name == "ALH":
+            fmt_s = str(ch.get_scalar("format", "S32_LE") or "S32_LE").strip()
+            rate_s = str(ch.get_scalar("rate", ch.get_scalar("fsync_rate", "48000")) or "48000").strip()
+            ch_s = str(ch.get_scalar("ch", ch.get_scalar("channels", ch.get_scalar("tdm_slots", "2"))) or "2").strip()
+            lines.append(f"\t\tformat\t{_fmt_conf_scalar(fmt_s)}")
+            lines.append(f"\t\trate\t{rate_s}")
+            lines.append(f"\t\tch\t{ch_s}")
+        elif cls_name in ("SSP", "SAI"):
+            sbits = str(ch.get_scalar("sample_bits", ch.get_scalar("tdm_slot_width", "32")) or "32").strip()
+            lines.append(f"\t\tsample_bits\t{sbits}")
+            if cls_name == "SSP":
+                for opt_k in ("io_clk", "default_hw_conf_id", "quirks", "bclk_delay", "mclk_id"):
+                    opt_v = str(ch.get_scalar(opt_k, "") or "").strip()
+                    if opt_v:
+                        lines.append(f"\t\t{opt_k}\t{_fmt_conf_scalar(opt_v)}")
+
+        # Preserve or synthesize child hw_config / pdm_config blocks
+        hw_children = [
+            sub for sub in ch.children
+            if sub.key.startswith("Object.Base.hw_config") or sub.key.startswith("Object.Base.pdm_config")
+        ]
+        if hw_children:
+            for sub in hw_children:
+                if sub.key.startswith("Object.Base.hw_config") and (
+                    sub.get_scalar("bclk_freq") is not None
+                    or sub.get_scalar("tdm_slot_width") is not None
+                    or sub.get_child("Object.Base.link_config") is not None
+                ):
+                    need_cardinal_hw = True
+                lines.append(serialize_config_node(sub, indent=2).rstrip("\n"))
+        else:
+            hw_id = did if did.lstrip("-").isdigit() else str(idx)
+            bclk_s = str(ch.get_scalar("bclk_rate", "") or "").strip()
+            tsw_s = str(ch.get_scalar("tdm_slot_width", "") or "").strip()
+            hw_lines = [
+                f'\t\tObject.Base.hw_config."1" {{',
+                f"\t\t\tid\t{hw_id}",
+                f"\t\t\tname\t{_fmt_conf_scalar(dname)}",
+            ]
+            if cls_name == "SSP" and bclk_s in _CARDINAL_BCLK_VALS:
+                need_cardinal_hw = True
+                hw_lines.append(f"\t\t\tbclk_freq\t{bclk_s}")
+                if tsw_s.isdigit():
+                    hw_lines.append(f"\t\t\ttdm_slot_width\t{tsw_s}")
+            hw_lines.append("\t\t}")
+            lines.append("\n".join(hw_lines))
+            if cls_name == "DMIC":
+                _add_inc("include/dais/pdm_config.conf")
+                lines.append(
+                    '\t\tObject.Base.pdm_config."0" {\n'
+                    "\t\t\tctrl_id\t0\n"
+                    "\t\t\tmic_a_enable\t1\n"
+                    "\t\t\tmic_b_enable\t1\n"
+                    "\t\t\tpolarity_a\t0\n"
+                    "\t\t\tpolarity_b\t0\n"
+                    "\t\t\tclk_edge\t0\n"
+                    "\t\t\tskew\t0\n"
+                    "\t\t}"
+                )
+
+        lines.append("\t}")
+        grouped.setdefault(cls_name, []).append("\n".join(lines))
+
+    sections: List[str] = []
+    for cls_name in sorted(grouped.keys()):
+        sections.append(f"\nObject.Dai.{cls_name} [\n" + "\n".join(grouped[cls_name]) + "\n]\n")
+    return ("".join(sections), need_cardinal_hw)
+
+
 def serialize_graph_for_save(vm: GraphViewModel, topology2_root: str) -> str:
     """Serialize a GraphViewModel into Topology2 (.conf) text according to its view_kind:
     - 'module' -> Class.Widget.<name> definition
@@ -961,17 +1127,24 @@ def _serialize_single_ctrl_cfg(
     cname = str(ctrl_cfg.get_scalar("name", "")).strip()
     if cname:
         lines.append(f"{pad}\tname\t'{cname}'\n")
-    pfile = _resolve_bytes_param_include(str(ctrl_cfg.get_scalar("included_param_file", "")), parent_wclass, topology2_root)
+    pfile_node = ctrl_cfg.get_child("included_param_file")
+    pfile_origin = pfile_node.origin if pfile_node is not None else "default"
+    pfile = _resolve_bytes_param_include(
+        str(pfile_node.value if pfile_node is not None else ""),
+        parent_wclass,
+        topology2_root,
+    )
     if ctype == "bytes":
         max_v = str(ctrl_cfg.get_scalar("max", "")).strip()
         if max_v.isdigit():
             lines.append(f"{pad}\tmax\t{max_v}\n")
-        if pfile:
+        bhex = str(ctrl_cfg.get_scalar("bytes_hex", "")).strip()
+        if bhex and (pfile_origin == "default" or not pfile):
+            lines.append(f'{pad}\tObject.Base.data."1" {{\n{pad}\t\tbytes\t"{bhex}"\n{pad}\t}}\n')
+        elif pfile:
             lines.append(f"{pad}\t<{pfile}>\n")
-        else:
-            bhex = str(ctrl_cfg.get_scalar("bytes_hex", "")).strip()
-            if bhex:
-                lines.append(f'{pad}\tObject.Base.data."1" {{\n{pad}\t\tbytes\t"{bhex}"\n{pad}\t}}\n')
+        elif bhex:
+            lines.append(f'{pad}\tObject.Base.data."1" {{\n{pad}\t\tbytes\t"{bhex}"\n{pad}\t}}\n')
     elif ctype == "mixer":
         min_v = str(ctrl_cfg.get_scalar("min", "")).strip()
         max_v = str(ctrl_cfg.get_scalar("max", "")).strip()
@@ -1234,48 +1407,60 @@ Class.Pipeline."tplg-container" {
             continue
         route_lines.append(f'\t{{\n\t\tsource\t"{u.id}"\n\t\tsink\t"{v.id}"\n\t}}')
 
-    # PCMs
+    # PCMs (support both binary decoder Object.PCM.pcm.<id> and workspace parser keys)
     pcm_blocks: List[str] = []
-    for ch in vm.root_config.children:
-        if ch.key.startswith("Object.PCM.pcm."):
-            pid_s = str(ch.get_scalar("id", "0"))
-            pname_s = str(ch.get_scalar("name", f"PCM {pid_s}"))
-            pdir_s = str(ch.get_scalar("direction", "playback"))
-            plines = [
-                f'\t{{',
-                f'\t\tid\t{pid_s}',
-                f'\t\tname\t{_fmt_conf_scalar(pname_s)}',
-                f'\t\tdirection\t{_fmt_conf_scalar(pdir_s)}',
-                f'\t\tObject.Base.fe_dai."1" {{\n\t\t\tname\t{_fmt_conf_scalar(pname_s)}\n\t\t}}',
-            ]
-            d0i3 = str(ch.get_scalar("capture_compatible_d0i3", "")).strip().lower()
-            if d0i3 in ("true", "1"):
-                plines.append("\t\tcapture_compatible_d0i3\ttrue")
-            for sub in ch.children:
-                if sub.key.startswith("Object.PCM.pcm_caps."):
-                    cap_s = str(sub.get_scalar("name", pname_s))
-                    fmts_s = str(sub.get_scalar("formats", "S16_LE,S32_LE"))
-                    rates_s = str(sub.get_scalar("rates", "48000"))
-                    cmin_s = str(sub.get_scalar("channels_min", "2"))
-                    cmax_s = str(sub.get_scalar("channels_max", "2"))
-                    cdir = "capture" if "capture" in sub.key else "playback"
-                    plines.append(
-                        f'\t\tObject.PCM.pcm_caps."{cdir}" {{\n'
-                        f'\t\t\tdirection\t"{cdir}"\n'
-                        f'\t\t\tname\t"{cap_s}"\n'
-                        f'\t\t\tformats\t"{fmts_s}"\n'
-                        f'\t\t\trates\t"{rates_s}"\n'
-                        f'\t\t\tchannels_min\t{cmin_s}\n'
-                        f'\t\t\tchannels_max\t{cmax_s}\n'
-                        f'\t\t}}'
-                    )
-            plines.append("\t}")
-            pcm_blocks.append("\n".join(plines))
+    for ch in _extract_pcm_nodes_for_export(vm.root_config):
+        pid_s = str(ch.get_scalar("id", "0"))
+        pname_s = str(ch.get_scalar("name", f"PCM {pid_s}"))
+        pdir_s = str(ch.get_scalar("direction", "playback"))
+        fe_node = ch.get_child("Object.Base.fe_dai")
+        fe_name = str(fe_node.get_scalar("name", pname_s)) if fe_node is not None else pname_s
+        plines = [
+            f'\t{{',
+            f'\t\tid\t{pid_s}',
+            f'\t\tname\t{_fmt_conf_scalar(pname_s)}',
+            f'\t\tdirection\t{_fmt_conf_scalar(pdir_s)}',
+            f'\t\tObject.Base.fe_dai."1" {{\n\t\t\tname\t{_fmt_conf_scalar(fe_name)}\n\t\t}}',
+        ]
+        d0i3 = str(ch.get_scalar("capture_compatible_d0i3", "")).strip().lower()
+        if d0i3 in ("true", "1"):
+            plines.append("\t\tcapture_compatible_d0i3\ttrue")
+        for sub in ch.children:
+            if sub.key.startswith("Object.PCM.pcm_caps.") or sub.key == "Object.PCM.pcm_caps" or sub.key.startswith("Object.PCM.pcm_caps "):
+                cap_s = str(sub.get_scalar("name", pname_s))
+                fmts_s = str(sub.get_scalar("formats", "S16_LE,S32_LE"))
+                rates_s = str(sub.get_scalar("rates", "48000"))
+                cmin_s = str(sub.get_scalar("channels_min", "2"))
+                cmax_s = str(sub.get_scalar("channels_max", "2"))
+                cdir_raw = str(sub.get_scalar("direction", "") or "").strip()
+                cdir = cdir_raw or ("capture" if "capture" in sub.key else "playback")
+                plines.append(
+                    f'\t\tObject.PCM.pcm_caps."{cdir}" {{\n'
+                    f'\t\t\tdirection\t"{cdir}"\n'
+                    f'\t\t\tname\t"{cap_s}"\n'
+                    f'\t\t\tformats\t"{fmts_s}"\n'
+                    f'\t\t\trates\t"{rates_s}"\n'
+                    f'\t\t\tchannels_min\t{cmin_s}\n'
+                    f'\t\t\tchannels_max\t{cmax_s}\n'
+                    f'\t\t}}'
+                )
+        plines.append("\t}")
+        pcm_blocks.append("\n".join(plines))
+
+    dai_section, need_cardinal_hw = _serialize_dai_sections(vm, topology2_root, seen_inc, inc_set)
+    if need_cardinal_hw and os.path.isfile(os.path.join(topology2_root, "platform/intel/hw_config_cardinal_clk.conf")):
+        inc_set = [p for p in inc_set if p != "include/dais/hw_config_simple.conf"]
+        seen_inc.discard("include/dais/hw_config_simple.conf")
+        if "platform/intel/hw_config_cardinal_clk.conf" not in seen_inc:
+            seen_inc.add("platform/intel/hw_config_cardinal_clk.conf")
+            inc_set.append("platform/intel/hw_config_cardinal_clk.conf")
+        inc_lines = "\n".join(f"<{rel}>" for rel in inc_set)
 
     pcm_section = f"\nObject.PCM.pcm [\n" + "\n".join(pcm_blocks) + "\n]\n" if pcm_blocks else ""
     route_section = f"\nObject.Base.route [\n" + "\n".join(route_lines) + "\n]\n" if route_lines else ""
+    manifest_hdr = _format_manifest_metadata_comment(vm)
 
-    conf_text = f"""<searchdir:include>
+    conf_text = f"""{manifest_hdr}<searchdir:include>
 <searchdir:include/common>
 <searchdir:include/components>
 <searchdir:include/controls>
@@ -1300,6 +1485,6 @@ IncludeByKey.PLATFORM {{
 \t"nvl"\t"platform/intel/ptl.conf"
 }}{pipe_container_cls}{inline_cls_txt}
 
-""" + pipelines_section + route_section + pcm_section
+""" + pipelines_section + route_section + pcm_section + dai_section
 
     return (conf_text, f"PLATFORM={plat_key}", _extract_active_pipeline_ids(vm))

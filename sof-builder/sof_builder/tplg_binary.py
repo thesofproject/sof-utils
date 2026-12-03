@@ -163,16 +163,46 @@ class WorkspaceVersionMatch:
 
 def extract_tplg_version_info(tplg: _ipc4.TplgIpc4Topology) -> TplgBinaryVersionInfo:
     """Extract protocol, SOF ABI version, and ALSA manifest version from a parsed .tplg."""
+    sof_bytes = bytes(getattr(tplg, "sof_abi_bytes", b"") or b"")
+    raw_maj = getattr(tplg, "sof_abi_major", None)
+    raw_min = getattr(tplg, "sof_abi_minor", None)
+    raw_pat = getattr(tplg, "sof_abi_patch", None)
+    has_decoded_abi = bool(sof_bytes) and raw_maj is not None and int(raw_maj) > 0
     return TplgBinaryVersionInfo(
         ipc_protocol=str(getattr(tplg, "ipc_protocol", "") or ""),
-        sof_abi_major=getattr(tplg, "sof_abi_major", None),
-        sof_abi_minor=getattr(tplg, "sof_abi_minor", None),
-        sof_abi_patch=getattr(tplg, "sof_abi_patch", None),
-        sof_abi_str=str(getattr(tplg, "sof_abi_str", "") or ""),
-        sof_abi_bytes=bytes(getattr(tplg, "sof_abi_bytes", b"") or b""),
+        sof_abi_major=int(raw_maj) if has_decoded_abi else None,
+        sof_abi_minor=int(raw_min) if (has_decoded_abi and raw_min is not None) else None,
+        sof_abi_patch=int(raw_pat) if (has_decoded_abi and raw_pat is not None) else None,
+        sof_abi_str=str(getattr(tplg, "sof_abi_str", "") or "") if has_decoded_abi else "",
+        sof_abi_bytes=sof_bytes,
         tplg_abi_version=int(getattr(tplg, "abi_version", 0) or 0),
         tplg_version=int(getattr(tplg, "tplg_version", 0) or 0),
     )
+
+
+VERSIONED_SNAPSHOT_SUBDIR = os.path.join("sof-builder", "versioned-sources")
+
+
+def is_versioned_snapshot_path(path: str) -> bool:
+    """Return True if path resides inside a read-only cached versioned-sources git snapshot."""
+    if not path:
+        return False
+    abs_p = os.path.abspath(path)
+    default_cache = os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", VERSIONED_SNAPSHOT_SUBDIR))
+    try:
+        if os.path.commonpath([abs_p, default_cache]) == default_cache:
+            return True
+    except ValueError:
+        pass
+    cur = os.path.dirname(abs_p) if not os.path.isdir(abs_p) else abs_p
+    for _ in range(8):
+        if os.path.isfile(os.path.join(cur, ".snapshot_ready")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False
 
 
 @dataclass
@@ -320,6 +350,46 @@ def _find_git_commit_for_abi(
     return None
 
 
+def _make_tree_readonly(root_dir: str) -> None:
+    """Recursively mark snapshot files 0o444 and subdirectories 0o555 to keep cache immutable."""
+    dir_paths: List[str] = []
+    for cur_dir, _dirs, files in os.walk(root_dir):
+        for fn in files:
+            fpath = os.path.join(cur_dir, fn)
+            try:
+                os.chmod(fpath, 0o444)
+            except OSError:
+                pass
+        if os.path.abspath(cur_dir) != os.path.abspath(root_dir):
+            dir_paths.append(cur_dir)
+    for dpath in reversed(dir_paths):
+        try:
+            os.chmod(dpath, 0o555)
+        except OSError:
+            pass
+
+
+def _rmtree_writable(root_dir: str) -> None:
+    if not os.path.exists(root_dir):
+        return
+    for cur_dir, dirs, files in os.walk(root_dir):
+        try:
+            os.chmod(cur_dir, 0o755)
+        except OSError:
+            pass
+        for dn in dirs:
+            try:
+                os.chmod(os.path.join(cur_dir, dn), 0o755)
+            except OSError:
+                pass
+        for fn in files:
+            try:
+                os.chmod(os.path.join(cur_dir, fn), 0o644)
+            except OSError:
+                pass
+    shutil.rmtree(root_dir, ignore_errors=True)
+
+
 def _materialize_git_topology_snapshot(
     git_root: str,
     commit_sha: str,
@@ -330,7 +400,7 @@ def _materialize_git_topology_snapshot(
 ) -> Optional[str]:
     """Extract historical topology2 + abi.h via `git archive` into a read-only cache dir."""
     base_cache = cache_root or os.path.join(
-        os.path.expanduser("~"), ".cache", "sof-builder", "versioned-sources"
+        os.path.expanduser("~"), ".cache", VERSIONED_SNAPSHOT_SUBDIR
     )
     ver_tag = f"{target_abi[0]}.{target_abi[1]}.{target_abi[2]}"
     snap_root = os.path.join(base_cache, f"{commit_sha[:12]}-abi-{ver_tag}")
@@ -342,7 +412,7 @@ def _materialize_git_topology_snapshot(
 
     tmp_root = f"{snap_root}.tmp.{os.getpid()}"
     try:
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        _rmtree_writable(tmp_root)
         os.makedirs(tmp_root, exist_ok=True)
         proc = subprocess.run(
             ["git", "-C", git_root, "archive", "--format=tar", commit_sha, tplg_rel, abi_rel],
@@ -362,13 +432,14 @@ def _materialize_git_topology_snapshot(
                 tf.extractall(tmp_root, members=safe_members)
         with open(os.path.join(tmp_root, ".snapshot_ready"), "w", encoding="utf-8") as mf:
             mf.write(f"{commit_sha}\n{ver_tag}\n")
+        _make_tree_readonly(tmp_root)
         if os.path.isdir(snap_root):
-            shutil.rmtree(snap_root, ignore_errors=True)
+            _rmtree_writable(snap_root)
         os.makedirs(os.path.dirname(snap_root), exist_ok=True)
         os.replace(tmp_root, snap_root)
         return snap_tplg_dir if os.path.isdir(snap_tplg_dir) else None
     except Exception:
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        _rmtree_writable(tmp_root)
         return None
 
 
@@ -586,6 +657,30 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
     extra_w = sorted(s_widgets - b_widgets)
     miss_r = sorted(b_routes - s_routes)
     extra_r = sorted(s_routes - b_routes)
+    miss_pcm = sorted(b_pcms - s_pcms)
+    extra_pcm = sorted(s_pcms - b_pcms)
+
+    def _collect_src_pin_fmt_sets(fmt_root: Optional[ConfigNode], prefix: str) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
+        rates: Set[int] = set()
+        chs: Set[int] = set()
+        bds: Set[int] = set()
+        vbds: Set[int] = set()
+        if not fmt_root or not fmt_root.children:
+            return rates, chs, bds, vbds
+        for item in fmt_root.children:
+            r_s = str(item.get_scalar(f"{prefix}rate", "") or "").strip()
+            c_s = str(item.get_scalar(f"{prefix}channels", "") or "").strip()
+            bd_s = str(item.get_scalar(f"{prefix}bit_depth", "") or "").strip()
+            vbd_s = str(item.get_scalar(f"{prefix}valid_bit_depth", "") or "").strip()
+            if r_s.isdigit() and int(r_s) > 0:
+                rates.add(int(r_s))
+            if c_s.isdigit() and int(c_s) > 0:
+                chs.add(int(c_s))
+            if bd_s.isdigit() and int(bd_s) > 0:
+                bds.add(int(bd_s))
+            if vbd_s.isdigit() and int(vbd_s) > 0:
+                vbds.add(int(vbd_s))
+        return rates, chs, bds, vbds
 
     param_diffs: List[str] = []
     for bw in tplg.widgets:
@@ -602,28 +697,40 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
         s_cpc_raw = str(sn.config.get_scalar("cpc", "")).strip()
         if b_cpc and s_cpc_raw.isdigit() and int(s_cpc_raw) != b_cpc:
             param_diffs.append(f"{bw.name}: cpc bin={b_cpc} vs src={s_cpc_raw}")
-        # Compare pin audio format channels/rates (distinguishes 2ch vs 4ch variants)
-        if bw.input_pin_fmts:
-            b_chs = {pf.audio_fmt.channels_count for pf in bw.input_pin_fmts if pf.audio_fmt.channels_count > 0}
-            s_fmt_node = sn.config.get_child("Object.Base.input_audio_format")
-            if s_fmt_node and s_fmt_node.children:
-                s_chs = set()
-                for item in s_fmt_node.children:
-                    cv = str(item.get_scalar("in_channels", "")).strip()
-                    if cv.isdigit():
-                        s_chs.add(int(cv))
-                if b_chs and s_chs and b_chs != s_chs:
-                    param_diffs.append(f"{bw.name}: in_channels bin={sorted(b_chs)} vs src={sorted(s_chs)}")
+
+        # Compare input and output pin audio format parameters (rates, channels, bit depths)
+        for io_dir, pin_fmts, block_key, pfx in (
+            ("in", bw.input_pin_fmts, "Object.Base.input_audio_format", "in_"),
+            ("out", bw.output_pin_fmts, "Object.Base.output_audio_format", "out_"),
+        ):
+            if not pin_fmts:
+                continue
+            b_rates = {pf.audio_fmt.sampling_frequency for pf in pin_fmts if pf.audio_fmt.sampling_frequency > 0}
+            b_chs = {pf.audio_fmt.channels_count for pf in pin_fmts if pf.audio_fmt.channels_count > 0}
+            b_bds = {pf.audio_fmt.bit_depth for pf in pin_fmts if pf.audio_fmt.bit_depth > 0}
+            b_vbds = {(pf.audio_fmt.valid_bit_depth or pf.audio_fmt.bit_depth) for pf in pin_fmts if (pf.audio_fmt.valid_bit_depth or pf.audio_fmt.bit_depth) > 0}
+            s_rates, s_chs, s_bds, s_vbds = _collect_src_pin_fmt_sets(sn.config.get_child(block_key), pfx)
+            if b_rates and s_rates and b_rates != s_rates:
+                param_diffs.append(f"{bw.name}: {pfx}rate bin={sorted(b_rates)} vs src={sorted(s_rates)}")
+            if b_chs and s_chs and b_chs != s_chs:
+                param_diffs.append(f"{bw.name}: {pfx}channels bin={sorted(b_chs)} vs src={sorted(s_chs)}")
+            if b_bds and s_bds and b_bds != s_bds:
+                param_diffs.append(f"{bw.name}: {pfx}bit_depth bin={sorted(b_bds)} vs src={sorted(s_bds)}")
+            if b_vbds and s_vbds and b_vbds != s_vbds:
+                param_diffs.append(f"{bw.name}: {pfx}valid_bit_depth bin={sorted(b_vbds)} vs src={sorted(s_vbds)}")
 
     # Subtract a small tie-breaker penalty per parameter mismatch so exact 2ch/4ch variants outscore siblings
     score = max(0.0, score - min(10.0, 0.5 * len(param_diffs)))
 
     is_exact = (
-        score >= 99.5
-        and not miss_p
+        not miss_p
         and not extra_p
         and not miss_w
         and not extra_w
+        and not miss_r
+        and not extra_r
+        and not miss_pcm
+        and not extra_pcm
         and not param_diffs
     )
 
@@ -641,6 +748,8 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
             parts.append(f"-{len(extra_w)} src-only widgets")
         if miss_r or extra_r:
             parts.append(f"routes diff (+{len(miss_r)}/-{len(extra_r)})")
+        if miss_pcm or extra_pcm:
+            parts.append(f"PCMs diff (+{len(miss_pcm)}/-{len(extra_pcm)})")
         if param_diffs:
             parts.append(f"{len(param_diffs)} param diffs")
         summary = "; ".join(parts) if parts else f"{score:.1f}% match"
@@ -1164,10 +1273,10 @@ def build_graph_from_tplg(
     for w in tplg.widgets:
         if w.pipeline_id not in tplg.pipelines:
             continue
-        if w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_OUT, _ipc4.SND_SOC_TPLG_DAPM_DAI_OUT) or ".capture" in w.name.lower():
+        if w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_OUT, _ipc4.SND_SOC_TPLG_DAPM_DAI_IN) or ".capture" in w.name.lower():
             pipe_dir_hints[w.pipeline_id] = "capture"
         elif w.pipeline_id not in pipe_dir_hints and (
-            w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_IN, _ipc4.SND_SOC_TPLG_DAPM_DAI_IN) or ".playback" in w.name.lower()
+            w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_IN, _ipc4.SND_SOC_TPLG_DAPM_DAI_OUT) or ".playback" in w.name.lower()
         ):
             pipe_dir_hints[w.pipeline_id] = "playback"
 
@@ -1262,6 +1371,40 @@ def build_graph_from_tplg(
             cfg.set_scalar("node_type", f"0x{w.word_tokens[_ipc4.SOF_TKN_COMP_NODE_TYPE]:x}", origin="instance")
         if _ipc4.SOF_TKN_DEEP_BUFFER_DMA_MS in w.word_tokens:
             cfg.set_scalar("deep_buffer_dma_ms", str(w.word_tokens[_ipc4.SOF_TKN_DEEP_BUFFER_DMA_MS]), origin="instance")
+        if _ipc4.SOF_TKN_COMP_PERIOD_SINK_COUNT in w.word_tokens:
+            cfg.set_scalar("period_sink_count", str(w.word_tokens[_ipc4.SOF_TKN_COMP_PERIOD_SINK_COUNT]), origin="instance")
+        if _ipc4.SOF_TKN_COMP_PERIOD_SOURCE_COUNT in w.word_tokens:
+            cfg.set_scalar("period_source_count", str(w.word_tokens[_ipc4.SOF_TKN_COMP_PERIOD_SOURCE_COUNT]), origin="instance")
+        if _ipc4.SOF_TKN_INTEL_DMIC_DRIVER_VERSION in w.word_tokens:
+            cfg.set_scalar("driver_version", str(w.word_tokens[_ipc4.SOF_TKN_INTEL_DMIC_DRIVER_VERSION]), origin="instance")
+
+        # Component-specific decoded configuration parameters (PGA gain/ramp, SRC, ASRC)
+        if wclass == "gain" or w.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_PGA:
+            curve_names = {
+                0: "windows_no_fade",
+                1: "windows_fade",
+                2: "linear",
+                3: "log",
+                4: "linear_zc",
+                5: "log_zc",
+            }
+            if _ipc4.SOF_TKN_GAIN_RAMP_TYPE in w.word_tokens or w.pga_curve_type != 0:
+                ct_name = curve_names.get(w.pga_curve_type, str(w.pga_curve_type))
+                cfg.set_scalar("curve_type", ct_name, origin="instance")
+            if _ipc4.SOF_TKN_GAIN_RAMP_DURATION in w.word_tokens or w.pga_curve_duration != 0:
+                cfg.set_scalar("curve_duration", str(w.pga_curve_duration), origin="instance")
+            if _ipc4.SOF_TKN_GAIN_VAL in w.word_tokens or w.pga_target_volume != 0x7FFFFFFF:
+                cfg.set_scalar("init_value", str(w.pga_target_volume), origin="instance")
+        elif wclass == "src" or w.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_SRC:
+            if _ipc4.SOF_TKN_SRC_RATE_IN in w.word_tokens:
+                cfg.set_scalar("rate_in", str(w.word_tokens[_ipc4.SOF_TKN_SRC_RATE_IN]), origin="instance")
+            if _ipc4.SOF_TKN_SRC_RATE_OUT in w.word_tokens or w.src_sink_rate > 0:
+                cfg.set_scalar("rate_out", str(w.src_sink_rate or w.word_tokens.get(_ipc4.SOF_TKN_SRC_RATE_OUT, 0)), origin="instance")
+        elif wclass == "asrc" or w.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_ASRC:
+            if _ipc4.SOF_TKN_ASRC_RATE_OUT in w.word_tokens or w.asrc_out_freq > 0:
+                cfg.set_scalar("rate_out", str(w.asrc_out_freq or w.word_tokens.get(_ipc4.SOF_TKN_ASRC_RATE_OUT, 0)), origin="instance")
+            if _ipc4.SOF_TKN_ASRC_OPERATION_MODE in w.word_tokens or w.asrc_mode != 0:
+                cfg.set_scalar("operation_mode", str(w.asrc_mode), origin="instance")
 
         pcm_match = stream_to_pcm.get(w.stream_name)
         if pcm_match is not None and wclass == "host-copier":
@@ -1397,14 +1540,38 @@ def build_graph_from_tplg(
             pnode.children.append(cap_caps)
         root_cfg.children.append(pnode)
 
+    # Enrich DAI links with stream direction hints from connected DAI copier widgets when missing
+    dai_widget_hints: Dict[Tuple[str, int], Tuple[str, str]] = {}
+    for w in tplg.widgets:
+        dt_w = w.str_tokens.get(_ipc4.SOF_TKN_DAI_TYPE, "")
+        di_w = w.word_tokens.get(_ipc4.SOF_TKN_DAI_INDEX)
+        if dt_w and di_w is not None:
+            w_dir = (
+                "capture"
+                if (
+                    w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_DAI_IN, _ipc4.SND_SOC_TPLG_DAPM_AIF_OUT)
+                    or ".capture" in w.name.lower()
+                    or "capture" in w.stream_name.lower()
+                )
+                else "playback"
+            )
+            dai_widget_hints[(dt_w.upper(), int(di_w))] = (w_dir, w.stream_name)
+
     for link in tplg.links:
         lnode = ConfigNode(key=f"Object.Dai.link.{link.link_id}", node_type="object", category_info="Binary Backend Link", origin="instance")
         lnode.set_scalar("id", str(link.link_id), origin="instance")
         lnode.set_scalar("name", link.name or f"link_{link.link_id}", origin="instance")
-        if _ipc4.SOF_TKN_DAI_TYPE in link.str_tokens:
-            lnode.set_scalar("dai_type", link.str_tokens[_ipc4.SOF_TKN_DAI_TYPE], origin="instance")
-        if _ipc4.SOF_TKN_DAI_INDEX in link.word_tokens:
-            lnode.set_scalar("dai_index", str(link.word_tokens[_ipc4.SOF_TKN_DAI_INDEX]), origin="instance")
+        dt_l = link.str_tokens.get(_ipc4.SOF_TKN_DAI_TYPE, "")
+        di_l = link.word_tokens.get(_ipc4.SOF_TKN_DAI_INDEX)
+        if dt_l:
+            lnode.set_scalar("dai_type", dt_l, origin="instance")
+        if di_l is not None:
+            lnode.set_scalar("dai_index", str(di_l), origin="instance")
+        if dt_l and di_l is not None and (dt_l.upper(), int(di_l)) in dai_widget_hints:
+            h_dir, h_sname = dai_widget_hints[(dt_l.upper(), int(di_l))]
+            lnode.set_scalar("direction", h_dir, origin="instance")
+            if h_sname and not link.name:
+                lnode.set_scalar("name", h_sname, origin="instance")
         if link.hw_configs:
             hw0 = link.hw_configs[0]
             if hw0.fsync_rate:

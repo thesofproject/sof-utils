@@ -235,6 +235,7 @@ class TopologyTextEditor(Gtk.Box):
         self.font_size_pt: int = max(MIN_FONT_SIZE_PT, min(MAX_FONT_SIZE_PT, int(font_size_pt)))
         self._search_matches: List[Tuple[int, int]] = []
         self._current_match_idx: int = -1
+        self._search_dirty: bool = False
         self._css_class_name = f"sof-code-editor-{id(self)}"
         self._font_css_provider = Gtk.CssProvider()
         self._gutter_digits: int = 2
@@ -914,7 +915,7 @@ class TopologyTextEditor(Gtk.Box):
         self.buffer.remove_tag_by_name("syn_search_match", start_it, end_it)
         self.buffer.remove_tag_by_name("syn_search_current", start_it, end_it)
         self._search_matches.clear()
-
+        self._search_dirty = False
         pat = self._compile_search_pattern()
         if pat is None:
             self._current_match_idx = -1
@@ -966,7 +967,7 @@ class TopologyTextEditor(Gtk.Box):
         if not self.find_revealer.get_reveal_child():
             self.open_find_bar(with_replace=False)
             return False
-        if not self._search_matches:
+        if self._search_dirty or not self._search_matches:
             self._refresh_search_matches(scroll_to_current=False)
         if not self._search_matches:
             return False
@@ -983,7 +984,7 @@ class TopologyTextEditor(Gtk.Box):
         if not self.find_revealer.get_reveal_child():
             self.open_find_bar(with_replace=False)
             return False
-        if not self._search_matches:
+        if self._search_dirty or not self._search_matches:
             self._refresh_search_matches(scroll_to_current=False)
         if not self._search_matches:
             return False
@@ -996,7 +997,7 @@ class TopologyTextEditor(Gtk.Box):
         return True
 
     def replace_current(self) -> bool:
-        if not self._search_matches:
+        if self._search_dirty or not self._search_matches:
             self._refresh_search_matches(scroll_to_current=False)
         if not self._search_matches or self._current_match_idx < 0:
             return False
@@ -1006,10 +1007,16 @@ class TopologyTextEditor(Gtk.Box):
             return False
         s_off, e_off = self._search_matches[self._current_match_idx]
         rep_raw = self.replace_entry.get_text()
-        cur_slice = self.get_text()[s_off:e_off]
+        full_text = self.get_text()
         if self.regex_btn.get_active():
             try:
-                replacement = pat.sub(rep_raw, cur_slice, count=1)
+                match_obj = next(
+                    (m for m in pat.finditer(full_text) if m.start() == s_off and m.end() == e_off),
+                    None,
+                )
+                if match_obj is None:
+                    return False
+                replacement = match_obj.expand(rep_raw)
             except re.error:
                 return False
         else:
@@ -1455,6 +1462,9 @@ class TopologyTextEditor(Gtk.Box):
     def _on_buffer_changed(self, _buf: Gtk.TextBuffer) -> None:
         if self._suppress_change_signal:
             return
+        self._search_matches.clear()
+        self._current_match_idx = -1
+        self._search_dirty = True
         self._error_line = None
         self._clear_error_highlight()
         self._update_gutter_width()

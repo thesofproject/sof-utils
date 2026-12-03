@@ -81,6 +81,7 @@ from .tplg_binary import (
     build_graph_from_tplg,
     extract_tplg_version_info,
     identify_tplg_source,
+    is_versioned_snapshot_path,
     resolve_workspace_for_binary,
 )
 from .tplg_ipc4 import TplgIpc4Parser
@@ -1949,6 +1950,12 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                     "primary_id": t.primary_id,
                     "secondary_id": t.secondary_id,
                     "source_file": t.canvas.vm.source_file if t.canvas.vm else "",
+                    "source_tplg": t.canvas.vm.source_tplg if t.canvas.vm else "",
+                    "tplg_mode": (
+                        "source"
+                        if t.tab_key.startswith("tplg:source:")
+                        else ("binary" if t.tab_key.startswith("tplg:bin:") else "")
+                    ),
                     "text_mode": bool(t.mode_switch_btn.get_active()),
                     "enabled_tb_io_ids": enabled_tb_io_ids,
                 }
@@ -2208,9 +2215,18 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 if tab_key.startswith("source:"):
                     tab = self.open_source_in_tab(pane_kind or "file", primary_id or source_file, secondary_id)
                 elif tab_key.startswith("tplg:"):
-                    fpath = primary_id if (primary_id and os.path.isfile(primary_id)) else source_file
-                    if fpath and os.path.isfile(fpath):
-                        tab = self.open_tplg_file_in_tab(fpath, force_mode="binary")
+                    tplg_path = str(tinfo.get("source_tplg", "") or "")
+                    if not tplg_path:
+                        parts_k = tab_key.split(":", 2)
+                        if len(parts_k) == 3:
+                            tplg_path = parts_k[2]
+                    if not tplg_path and primary_id.lower().endswith(".tplg"):
+                        tplg_path = primary_id
+                    fmode = str(tinfo.get("tplg_mode", "") or "")
+                    if fmode not in ("source", "binary"):
+                        fmode = "source" if tab_key.startswith("tplg:source:") else "binary"
+                    if tplg_path and os.path.isfile(tplg_path):
+                        tab = self.open_tplg_file_in_tab(tplg_path, force_mode=fmode)
                 elif tab_key.startswith("file:"):
                     fpath = primary_id if (primary_id and os.path.isfile(primary_id)) else source_file
                     if fpath and os.path.isfile(fpath):
@@ -2687,9 +2703,21 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
             debug_log_action("TEXT-COMMIT-ERROR", f"Parse error in '{fallback_title}'", str(exc))
             return False, str(exc)
 
-        # Record undo snapshot on canvas before replacing view model
+        # Record undo snapshot on canvas and preserve binary manifest/provenance before replacing view model
         if old_vm is not None:
             tab_page.canvas.record_undo_snapshot("Edit Topology Text")
+            if getattr(old_vm, "source_tplg", "") and not getattr(new_vm, "source_tplg", ""):
+                new_vm.source_tplg = old_vm.source_tplg
+            if getattr(old_vm, "binary_match_summary", "") and not getattr(new_vm, "binary_match_summary", ""):
+                new_vm.binary_match_summary = old_vm.binary_match_summary
+            if (
+                old_vm.root_config is not None
+                and new_vm.root_config is not None
+                and new_vm.root_config.get_child("Object.Base.manifest") is None
+            ):
+                old_manifest = old_vm.root_config.get_child("Object.Base.manifest")
+                if old_manifest is not None:
+                    new_vm.root_config.children.append(old_manifest.clone())
             # Preserve existing node coordinates when node & edge topology structure is unchanged
             if (
                 set(old_vm.nodes.keys()) == set(new_vm.nodes.keys())
@@ -3072,6 +3100,13 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                 )
 
             version_ok_for_source = ver_match.status not in ("ipc3_unsupported", "mismatch")
+            has_format_diff = bool(
+                match_res is not None
+                and any(
+                    any(tok in d for tok in ("_rate", "_bit_depth", "_channels"))
+                    for d in match_res.diff.param_diffs
+                )
+            )
             use_source = (
                 match_res is not None
                 and match_res.source_vm is not None
@@ -3080,6 +3115,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
                     or (
                         force_mode == "auto"
                         and version_ok_for_source
+                        and not has_format_diff
                         and (match_res.diff.is_exact or match_res.diff.similarity_pct >= 95.0)
                     )
                 )
@@ -3206,9 +3242,16 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         # If the user is currently in Text Editor mode or has unapplied text edits, commit to diagram first
         in_text_mode = active.view_stack.get_visible_child_name() == "text"
         if in_text_mode or active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            ok_commit = active.text_editor.commit_to_diagram()
+            if not ok_commit and not in_text_mode:
+                self.status_lbl.set_text("Cannot save: fix syntax/parse errors in Text Editor first")
+                return False
         vm = active.canvas.vm
         abs_path = os.path.abspath(target_path)
+        if is_versioned_snapshot_path(abs_path):
+            self.append_log(f"Refused to overwrite read-only cached git snapshot: {abs_path}")
+            self.status_lbl.set_text("Read-only cached snapshot: choose a writable destination via Save As")
+            return False
         try:
             parent_dir = os.path.dirname(abs_path)
             if parent_dir:
@@ -3244,7 +3287,16 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         if active is None or active.canvas.vm is None:
             return False
         vm = active.canvas.vm
-        if active.is_untitled or not vm.source_file:
+        if (
+            active.is_untitled
+            or not vm.source_file
+            or is_versioned_snapshot_path(vm.source_file)
+            or (os.path.exists(vm.source_file) and not os.access(vm.source_file, os.W_OK))
+        ):
+            if vm.source_file and is_versioned_snapshot_path(vm.source_file):
+                self.status_lbl.set_text(
+                    "Snapshot source is read-only — Save As to write to a local workspace file"
+                )
             self.action_save_as()
             return False
         return self.save_active_tab_to_path(vm.source_file)
@@ -3255,7 +3307,9 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         if active is None or active.canvas.vm is None or self.compiler is None:
             return
         if active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            if not active.text_editor.commit_to_diagram():
+                self.status_lbl.set_text("Cannot export .tplg: fix Text Editor errors first")
+                return
         vm = active.canvas.vm
         dialog = Gtk.FileDialog.new()
         dialog.set_title(f"Compile & Export {vm.title} to .tplg…")
@@ -3352,7 +3406,9 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         if active is None or active.canvas.vm is None:
             return False
         if active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            if not active.text_editor.commit_to_diagram():
+                self.status_lbl.set_text("Cannot export PDF: fix Text Editor errors first")
+                return False
         abs_path = os.path.abspath(target_path)
         try:
             ok = active.canvas.export_to_pdf(abs_path)
@@ -5422,7 +5478,9 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
     def _on_export_conf_clicked(self, _btn: Gtk.Button) -> None:
         active = self.get_active_tab()
         if active and active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            if not active.text_editor.commit_to_diagram():
+                self.status_lbl.set_text("Cannot export .conf: fix Text Editor errors first")
+                return
         if not self.canvas.vm or not self.compiler:
             return
         self.left_panel.show_compile_pane()
@@ -5463,7 +5521,9 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
     def _on_compile_clicked(self, _btn: Gtk.Button) -> None:
         active = self.get_active_tab()
         if active and active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            if not active.text_editor.commit_to_diagram():
+                self.status_lbl.set_text("Cannot compile: fix Text Editor errors first")
+                return
         if not self.canvas.vm or not self.compiler:
             return
         vm = self.canvas.vm
@@ -5481,7 +5541,7 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
         def worker() -> None:
             res = self.compiler.compile_graph(
                 vm,
-                prefer_full_topology=(vm.view_kind == "topology" and bool(vm.source_tplg) and not vm.source_file),
+                prefer_full_topology=(vm.view_kind == "topology" and bool(vm.source_tplg)),
             )
             GLib.idle_add(self._on_compile_finished, res, False)
 
@@ -5490,7 +5550,9 @@ class Topology2MainWindow(Gtk.ApplicationWindow):
     def _on_run_testbench_clicked(self, _btn: Gtk.Button) -> None:
         active = self.get_active_tab()
         if active and active.text_editor.is_modified_in_text:
-            active.text_editor.commit_to_diagram()
+            if not active.text_editor.commit_to_diagram():
+                self.status_lbl.set_text("Cannot run testbench: fix Text Editor errors first")
+                return
         if not self.canvas.vm or not self.compiler or not self.tb_runner:
             return
         vm = self.canvas.vm
