@@ -36,15 +36,24 @@ def serialize_config_node(node: ConfigNode, indent: int = 0) -> str:
         val_str = str(node.value)
         if val_str == "":
             return ""
-        if any(c in val_str for c in (" ", "\t", "$", ",", ":")) and not (
+        if "$" in val_str and any(c in val_str for c in (" ", "\t")) and not (
             val_str.startswith('"') or val_str.startswith("'")
         ):
             val_str = f"'{val_str}'"
+        else:
+            val_str = _fmt_conf_scalar(val_str)
         return f"{pad}{node.key}\t{val_str}\n"
 
     if node.node_type == "array":
         lines = [f"{pad}{node.key} [\n"]
         for ch in node.children:
+            if ch.node_type == "scalar" or (
+                not ch.children and ch.key != "{}" and not ch.key.startswith("[")
+            ):
+                elem_v = ch.value if str(ch.value) != "" else ch.key
+                if str(elem_v) != "":
+                    lines.append(f"{pad}\t{_fmt_conf_scalar(str(elem_v))}\n")
+                continue
             lines.append(f"{pad}\t{{\n")
             for sub in ch.children:
                 s = serialize_config_node(sub, indent + 2)
@@ -263,6 +272,12 @@ def generate_compilable_conf(
     Returns:
         (conf_text, defines_str, pipeline_ids_for_testbench)
     """
+    if prefer_full_topology and vm.view_kind == "topology":
+        return _generate_full_topology_conf(
+            vm,
+            topology2_root,
+            target_platform=target_platform,
+        )
     if (
         vm.view_kind == "topology"
         and vm.source_file
@@ -274,12 +289,6 @@ def generate_compilable_conf(
             topology2_root,
             target_platform=target_platform,
             extra_platform_conf=extra_platform_conf,
-        )
-    if prefer_full_topology and vm.view_kind == "topology":
-        return _generate_full_topology_conf(
-            vm,
-            topology2_root,
-            target_platform=target_platform,
         )
     return _generate_standalone_harness_conf(
         vm,
@@ -331,6 +340,7 @@ def _generate_modified_topology_conf(
     full_text = base_text
     if extra_blocks:
         full_text = base_text + "\n# --- GUI Edits ---\n" + "\n".join(extra_blocks)
+    full_text = ensure_manifest_metadata_header(full_text, vm)
 
     return (full_text, ",".join(defines_parts), tb_pipes)
 
@@ -749,6 +759,21 @@ def _format_manifest_metadata_comment(vm: GraphViewModel) -> str:
     return "# @sof-builder-manifest: " + " ".join(kv_parts) + "\n"
 
 
+def ensure_manifest_metadata_header(conf_text: str, vm: GraphViewModel) -> str:
+    """Insert or refresh `# @sof-builder-manifest:` header without duplicating stale lines."""
+    cleaned_lines = [
+        ln for ln in conf_text.splitlines(keepends=True)
+        if not ln.lstrip().startswith("# @sof-builder-manifest:")
+    ]
+    body = "".join(cleaned_lines)
+    manifest_hdr = _format_manifest_metadata_comment(vm)
+    if not manifest_hdr:
+        return body
+    lines = body.splitlines(keepends=True)
+    insert_idx = 1 if (lines and "SPDX-License-Identifier" in lines[0]) else 0
+    return "".join(lines[:insert_idx]) + manifest_hdr + "".join(lines[insert_idx:])
+
+
 def _extract_pcm_nodes_for_export(root_cfg: ConfigNode) -> List[ConfigNode]:
     """Return PCM ConfigNodes produced either by the binary decoder or Topology2Workspace parser."""
     out: List[ConfigNode] = []
@@ -815,6 +840,11 @@ def _serialize_dai_sections(
             lines.append(f"\t\tname\t{_fmt_conf_scalar(dname)}")
 
         # Satisfy mandatory attributes per DAI class (matching topology2/include/dais/*.conf)
+        def_hw = str(
+            ch.get_scalar("default_hw_config_id", ch.get_scalar("default_hw_conf_id", "")) or ""
+        ).strip()
+        if def_hw:
+            lines.append(f"\t\tdefault_hw_config_id\t{_fmt_conf_scalar(def_hw)}")
         if cls_name == "DMIC":
             npdm = str(ch.get_scalar("num_pdm_active", "2") or "2").strip()
             lines.append(f"\t\tnum_pdm_active\t{npdm}")
@@ -832,7 +862,7 @@ def _serialize_dai_sections(
             sbits = str(ch.get_scalar("sample_bits", ch.get_scalar("tdm_slot_width", "32")) or "32").strip()
             lines.append(f"\t\tsample_bits\t{sbits}")
             if cls_name == "SSP":
-                for opt_k in ("io_clk", "default_hw_conf_id", "quirks", "bclk_delay", "mclk_id"):
+                for opt_k in ("io_clk", "quirks", "bclk_delay", "mclk_id"):
                     opt_v = str(ch.get_scalar(opt_k, "") or "").strip()
                     if opt_v:
                         lines.append(f"\t\t{opt_k}\t{_fmt_conf_scalar(opt_v)}")
@@ -847,6 +877,10 @@ def _serialize_dai_sections(
                 if sub.key.startswith("Object.Base.hw_config") and (
                     sub.get_scalar("bclk_freq") is not None
                     or sub.get_scalar("tdm_slot_width") is not None
+                    or sub.get_scalar("mclk_freq") is not None
+                    or sub.get_scalar("fsync_freq") is not None
+                    or sub.get_scalar("tdm_slots") is not None
+                    or sub.get_scalar("format") is not None
                     or sub.get_child("Object.Base.link_config") is not None
                 ):
                     need_cardinal_hw = True
@@ -918,7 +952,7 @@ def serialize_graph_for_save(vm: GraphViewModel, topology2_root: str) -> str:
             in_pins = "1"
             out_pins = "1"
 
-        return f"""# SPDX-License-Identifier: BSD-3-Clause
+        return ensure_manifest_metadata_header(f"""# SPDX-License-Identifier: BSD-3-Clause
 # Generated by SOF Topology2 Visual Graph Editor (Module)
 
 Class.Widget."{mname}" {{
@@ -950,7 +984,7 @@ Class.Widget."{mname}" {{
 \tnum_input_pins\t\t{in_pins}
 \tnum_output_pins\t\t{out_pins}
 }}
-"""
+""", vm)
 
     if vm.view_kind == "pipeline":
         pname = vm.title.replace("Class.Pipeline.", "").strip() or "custom-feature-pipeline"
@@ -973,7 +1007,7 @@ Class.Widget."{mname}" {{
 
         w_str = "\n".join(w_blocks)
         r_str = "\n".join(routes_blocks)
-        return f"""# SPDX-License-Identifier: BSD-3-Clause
+        return ensure_manifest_metadata_header(f"""# SPDX-License-Identifier: BSD-3-Clause
 # Generated by SOF Topology2 Visual Graph Editor (Feature Topology Pipeline)
 
 Class.Pipeline."{pname}" {{
@@ -997,7 +1031,7 @@ Class.Pipeline."{pname}" {{
 {r_str}
 \t]
 }}
-"""
+""", vm)
 
     if vm.view_kind == "function_topology":
         pipe_blocks: List[str] = []
@@ -1028,7 +1062,7 @@ Class.Pipeline."{pname}" {{
             r_blocks.append(f'\t{{\n\t\tsource\t"{u.id}"\n\t\tsink\t"{v.id}"\n\t}}')
         p_str = "\n".join(pipe_blocks)
         r_str = "\n".join(r_blocks)
-        return f"""# SPDX-License-Identifier: BSD-3-Clause
+        return ensure_manifest_metadata_header(f"""# SPDX-License-Identifier: BSD-3-Clause
 # Generated by SOF Topology2 Visual Graph Editor (Function Topology)
 
 Object.Pipeline {{
@@ -1038,12 +1072,12 @@ Object.Pipeline {{
 Object.Base.route [
 {r_str}
 ]
-"""
+""", vm)
 
     conf_text, _, _ = generate_compilable_conf(
         vm, topology2_root, prefer_full_topology=(vm.view_kind == "topology")
     )
-    return conf_text
+    return ensure_manifest_metadata_header(conf_text, vm)
 
 
 def _fmt_conf_scalar(val: str) -> str:
@@ -1070,21 +1104,16 @@ def _infer_node_type_macro(wclass: str, copier_type: str, direction: str) -> str
 
 
 def _serialize_audio_format_block(node: GraphNode, cfg_key: str, indent: int = 1) -> str:
-    fmt_node = node.config.get_child(cfg_key)
-    if fmt_node is None or not fmt_node.children:
+    fmt_nodes = [
+        c for c in node.config.children
+        if c.key in (cfg_key, f"CombineArrays.{cfg_key}") and c.children
+    ]
+    if not fmt_nodes:
         return ""
-    pad = "\t" * indent
-    lines = [f"{pad}{cfg_key} [\n"]
-    for item in fmt_node.children:
-        if item.node_type != "object":
-            continue
-        lines.append(f"{pad}\t{{\n")
-        for sc in item.children:
-            if sc.node_type == "scalar" and str(sc.value) != "":
-                lines.append(f"{pad}\t\t{sc.key}\t{_fmt_conf_scalar(str(sc.value))}\n")
-        lines.append(f"{pad}\t}}\n")
-    lines.append(f"{pad}]\n")
-    return "".join(lines)
+    blocks: List[str] = []
+    for fmt_node in fmt_nodes:
+        blocks.append(serialize_config_node(fmt_node, indent=indent))
+    return "".join(blocks)
 
 
 def _serialize_widget_controls(node: GraphNode, vm: GraphViewModel, topology2_root: str, indent: int = 1) -> str:
@@ -1300,7 +1329,10 @@ Class.Pipeline."tplg-container" {
         ]
         sched_lines = ['\t\tObject.Widget.pipeline."1" {', f"\t\t\tindex\t{pid}"]
         if cont is not None:
-            for pk in ("priority", "lp_mode", "core_id", "period", "time_domain", "dynamic_pipeline"):
+            core_val = str(cont.config.get_scalar("core", cont.config.get_scalar("core_id", "")) or "").strip()
+            if core_val != "":
+                sched_lines.append(f"\t\t\tcore\t{_fmt_conf_scalar(core_val)}")
+            for pk in ("priority", "lp_mode", "period", "time_domain", "dynamic_pipeline"):
                 pv = str(cont.config.get_scalar(pk, "")).strip()
                 if pv != "":
                     sched_lines.append(f"\t\t\t{pk}\t{_fmt_conf_scalar(pv)}")
@@ -1454,7 +1486,7 @@ Class.Pipeline."tplg-container" {
         if "platform/intel/hw_config_cardinal_clk.conf" not in seen_inc:
             seen_inc.add("platform/intel/hw_config_cardinal_clk.conf")
             inc_set.append("platform/intel/hw_config_cardinal_clk.conf")
-        inc_lines = "\n".join(f"<{rel}>" for rel in inc_set)
+    inc_lines = "\n".join(f"<{rel}>" for rel in inc_set)
 
     pcm_section = f"\nObject.PCM.pcm [\n" + "\n".join(pcm_blocks) + "\n]\n" if pcm_blocks else ""
     route_section = f"\nObject.Base.route [\n" + "\n".join(route_lines) + "\n]\n" if route_lines else ""

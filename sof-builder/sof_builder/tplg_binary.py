@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .model import (
     CMakeTargetVariant,
@@ -660,27 +660,134 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
     miss_pcm = sorted(b_pcms - s_pcms)
     extra_pcm = sorted(s_pcms - b_pcms)
 
-    def _collect_src_pin_fmt_sets(fmt_root: Optional[ConfigNode], prefix: str) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
+    def _collect_src_pin_fmt_sets(
+        cfg: ConfigNode, block_key: str, prefix: str
+    ) -> Tuple[Set[int], Set[int], Set[int], Set[int], Set[str], Set[str]]:
         rates: Set[int] = set()
         chs: Set[int] = set()
         bds: Set[int] = set()
         vbds: Set[int] = set()
-        if not fmt_root or not fmt_root.children:
-            return rates, chs, bds, vbds
-        for item in fmt_root.children:
-            r_s = str(item.get_scalar(f"{prefix}rate", "") or "").strip()
-            c_s = str(item.get_scalar(f"{prefix}channels", "") or "").strip()
-            bd_s = str(item.get_scalar(f"{prefix}bit_depth", "") or "").strip()
-            vbd_s = str(item.get_scalar(f"{prefix}valid_bit_depth", "") or "").strip()
-            if r_s.isdigit() and int(r_s) > 0:
-                rates.add(int(r_s))
-            if c_s.isdigit() and int(c_s) > 0:
-                chs.add(int(c_s))
-            if bd_s.isdigit() and int(bd_s) > 0:
-                bds.add(int(bd_s))
-            if vbd_s.isdigit() and int(vbd_s) > 0:
-                vbds.add(int(vbd_s))
-        return rates, chs, bds, vbds
+        stypes: Set[str] = set()
+        ils: Set[str] = set()
+
+        def _extract_node_scalars(item: ConfigNode, fname: str) -> List[str]:
+            sub = item.get_child(fname)
+            if sub is None:
+                return []
+            if sub.node_type == "scalar":
+                sv = str(sub.value).strip()
+                return [sv] if sv else []
+            out: List[str] = []
+            for x in sub.children:
+                cand = str(x.value if str(x.value or "") != "" else x.key).strip()
+                if cand:
+                    out.append(cand)
+            return out
+
+        def _norm_st(raw_st: str) -> str:
+            u = raw_st.strip().strip('"').strip("'").upper()
+            if "FLOAT" in u or u == "4":
+                return "float"
+            if "UNSIGNED" in u or u == "3":
+                return "unsigned"
+            if "SIGNED" in u or u == "2":
+                return "signed"
+            if "MSB" in u or u == "0":
+                return "msb"
+            if "LSB" in u or u == "1":
+                return "lsb"
+            if "A_LAW" in u or u == "5":
+                return "a_law"
+            if "MU_LAW" in u or u == "6":
+                return "mu_law"
+            return u.lower()
+
+        def _norm_il(raw_il: str) -> str:
+            u = raw_il.strip().strip('"').strip("'").lower()
+            if "non" in u or u == "1":
+                return "non-interleaved"
+            if "interleaved" in u or u == "0":
+                return "interleaved"
+            return u
+
+        fmt_roots = [
+            c for c in cfg.children
+            if c.key in (block_key, f"CombineArrays.{block_key}") and c.children
+        ]
+        for fmt_root in fmt_roots:
+            for item in fmt_root.children:
+                for r_s in _extract_node_scalars(item, f"{prefix}rate"):
+                    if r_s.isdigit() and int(r_s) > 0:
+                        rates.add(int(r_s))
+                for c_s in _extract_node_scalars(item, f"{prefix}channels"):
+                    if c_s.isdigit() and int(c_s) > 0:
+                        chs.add(int(c_s))
+                for bd_s in _extract_node_scalars(item, f"{prefix}bit_depth"):
+                    if bd_s.isdigit() and int(bd_s) > 0:
+                        bds.add(int(bd_s))
+                for vbd_s in _extract_node_scalars(item, f"{prefix}valid_bit_depth"):
+                    if vbd_s.isdigit() and int(vbd_s) > 0:
+                        vbds.add(int(vbd_s))
+                for st_s in _extract_node_scalars(item, f"{prefix}sample_type"):
+                    nst = _norm_st(st_s)
+                    if nst:
+                        stypes.add(nst)
+                for il_s in _extract_node_scalars(item, f"{prefix}interleaving_style"):
+                    nil = _norm_il(il_s)
+                    if nil:
+                        ils.add(nil)
+        if fmt_roots:
+            if not stypes:
+                stypes.add("lsb")
+            if not ils:
+                ils.add("interleaved")
+        return rates, chs, bds, vbds, stypes, ils
+
+    _stype_idx_map = {
+        0: "msb", 1: "lsb", 2: "signed", 3: "unsigned",
+        4: "float", 5: "a_law", 6: "mu_law",
+    }
+    _curve_map = {
+        "windows_no_fade": 0, "windows_fade": 1, "linear": 2,
+        "log": 3, "linear_zc": 4, "log_zc": 5,
+    }
+
+    def _parse_int_opt(raw_v: Any) -> Optional[int]:
+        s = str(raw_v or "").strip().strip('"').strip("'")
+        if not s or s.startswith("$"):
+            return None
+        try:
+            return int(s, 0)
+        except ValueError:
+            return None
+
+    def _parse_bytes_hex_str(raw_v: str) -> Optional[bytes]:
+        toks = [t for t in re.split(r"[\s,]+", str(raw_v or "").strip().strip('"').strip("'")) if t]
+        if not toks:
+            return None
+        out = bytearray()
+        for t in toks:
+            try:
+                v = int(t, 16) if t.lower().startswith("0x") or any(c in "abcdefABCDEF" for c in t) else int(t, 10)
+            except ValueError:
+                return None
+            if not (0 <= v <= 255):
+                return None
+            out.append(v)
+        return bytes(out)
+
+    def _src_controls_for(sn: GraphNode) -> List[Tuple[str, ConfigNode]]:
+        ctl_nodes = [
+            (c.class_name, c.config)
+            for c in vm.nodes.values()
+            if c.parent_node_id == sn.id and c.class_category == "Control"
+        ]
+        if ctl_nodes:
+            return ctl_nodes
+        cg = sn.config.get_child("Object.Control")
+        if cg is None:
+            return []
+        return [(ch.key.split(".", 1)[0], ch) for ch in cg.children]
 
     param_diffs: List[str] = []
     for bw in tplg.widgets:
@@ -694,12 +801,123 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
         if bw.num_output_pins != s_out:
             param_diffs.append(f"{bw.name}: output_pins bin={bw.num_output_pins} vs src={s_out}")
         b_cpc = bw.word_tokens.get(_ipc4.SOF_TKN_COMP_CPC, 0)
-        s_cpc_raw = str(sn.config.get_scalar("cpc", "")).strip()
-        if b_cpc and s_cpc_raw.isdigit() and int(s_cpc_raw) != b_cpc:
+        s_cpc_raw = _parse_int_opt(sn.config.get_scalar("cpc", ""))
+        if b_cpc and s_cpc_raw is not None and s_cpc_raw != b_cpc:
             param_diffs.append(f"{bw.name}: cpc bin={b_cpc} vs src={s_cpc_raw}")
 
-        # Compare input and output pin audio format parameters (rates, channels, bit depths)
-        for io_dir, pin_fmts, block_key, pfx in (
+        # Component-specific decoded parameters (gain/ramp, SRC, ASRC)
+        if sn.class_name == "gain" or bw.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_PGA:
+            if _ipc4.SOF_TKN_GAIN_RAMP_TYPE in bw.word_tokens or bw.pga_curve_type != 0:
+                s_ct_raw = str(sn.config.get_scalar("curve_type", "") or "").strip().lower()
+                s_ct = _curve_map.get(s_ct_raw, _parse_int_opt(s_ct_raw))
+                if s_ct is not None and s_ct != bw.pga_curve_type:
+                    param_diffs.append(f"{bw.name}: curve_type bin={bw.pga_curve_type} vs src={s_ct_raw}")
+            if _ipc4.SOF_TKN_GAIN_RAMP_DURATION in bw.word_tokens or bw.pga_curve_duration != 0:
+                s_cd = _parse_int_opt(sn.config.get_scalar("curve_duration", ""))
+                if s_cd is not None and s_cd != bw.pga_curve_duration:
+                    param_diffs.append(f"{bw.name}: curve_duration bin={bw.pga_curve_duration} vs src={s_cd}")
+            if _ipc4.SOF_TKN_GAIN_VAL in bw.word_tokens or bw.pga_target_volume != 0x7FFFFFFF:
+                s_iv = _parse_int_opt(sn.config.get_scalar("init_value", ""))
+                if s_iv is not None and s_iv != bw.pga_target_volume:
+                    param_diffs.append(f"{bw.name}: init_value bin={bw.pga_target_volume} vs src={s_iv}")
+        elif sn.class_name == "src" or bw.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_SRC:
+            if _ipc4.SOF_TKN_SRC_RATE_IN in bw.word_tokens:
+                s_ri = _parse_int_opt(sn.config.get_scalar("rate_in", ""))
+                b_ri = bw.word_tokens[_ipc4.SOF_TKN_SRC_RATE_IN]
+                if s_ri is not None and s_ri != b_ri:
+                    param_diffs.append(f"{bw.name}: src rate_in bin={b_ri} vs src={s_ri}")
+            if _ipc4.SOF_TKN_SRC_RATE_OUT in bw.word_tokens or bw.src_sink_rate > 0:
+                s_ro = _parse_int_opt(sn.config.get_scalar("rate_out", ""))
+                b_ro = bw.src_sink_rate or bw.word_tokens.get(_ipc4.SOF_TKN_SRC_RATE_OUT, 0)
+                if s_ro is not None and b_ro and s_ro != b_ro:
+                    param_diffs.append(f"{bw.name}: src rate_out bin={b_ro} vs src={s_ro}")
+        elif sn.class_name == "asrc" or bw.orig_dapm_type == _ipc4.SND_SOC_TPLG_DAPM_ASRC:
+            if _ipc4.SOF_TKN_ASRC_RATE_OUT in bw.word_tokens or bw.asrc_out_freq > 0:
+                s_ao = _parse_int_opt(sn.config.get_scalar("rate_out", ""))
+                b_ao = bw.asrc_out_freq or bw.word_tokens.get(_ipc4.SOF_TKN_ASRC_RATE_OUT, 0)
+                if s_ao is not None and b_ao and s_ao != b_ao:
+                    param_diffs.append(f"{bw.name}: asrc rate_out bin={b_ao} vs src={s_ao}")
+            if _ipc4.SOF_TKN_ASRC_OPERATION_MODE in bw.word_tokens or bw.asrc_mode != 0:
+                s_am = _parse_int_opt(sn.config.get_scalar("operation_mode", ""))
+                if s_am is not None and s_am != bw.asrc_mode:
+                    param_diffs.append(f"{bw.name}: asrc mode bin={bw.asrc_mode} vs src={s_am}")
+
+        # Compare kcontrol metadata and bytes-control payloads
+        if bw.orig_kcontrols:
+            src_ctls = _src_controls_for(sn)
+            used_src_idxs: Set[int] = set()
+            for kc in bw.orig_kcontrols:
+                if kc.ops_info == _ipc4.SND_SOC_TPLG_CTL_BYTES or kc.ctl_type == _ipc4.SND_SOC_TPLG_TYPE_BYTES:
+                    ktype = "bytes"
+                elif kc.enum_texts or kc.ctl_type == _ipc4.SND_SOC_TPLG_TYPE_ENUM:
+                    ktype = "enum"
+                else:
+                    ktype = "mixer"
+                match_i = next(
+                    (
+                        i for i, (st, scfg) in enumerate(src_ctls)
+                        if i not in used_src_idxs
+                        and st == ktype
+                        and str(scfg.get_scalar("name", "") or "").strip() == kc.name
+                    ),
+                    None,
+                )
+                if match_i is None:
+                    match_i = next(
+                        (i for i, (st, _scfg) in enumerate(src_ctls) if i not in used_src_idxs and st == ktype),
+                        None,
+                    )
+                if match_i is None:
+                    param_diffs.append(f"{bw.name}: missing {ktype} control '{kc.name}'")
+                    continue
+                used_src_idxs.add(match_i)
+                _, scfg = src_ctls[match_i]
+                if ktype == "bytes":
+                    b_payload = kc.raw_priv_data or kc.abi_data
+                    s_hex = str(scfg.get_scalar("bytes_hex", "") or "").strip()
+                    if not s_hex:
+                        data_grp = next((ch for ch in scfg.children if ch.key.startswith("Object.Base.data")), None)
+                        if data_grp is not None:
+                            s_hex = str(data_grp.get_scalar("bytes", "") or "").strip()
+                    s_payload = _parse_bytes_hex_str(s_hex) if s_hex else None
+                    if s_payload is not None:
+                        if s_payload != b_payload:
+                            param_diffs.append(f"{bw.name}: bytes control '{kc.name}' payload differs")
+                    elif b_payload:
+                        inc_p = str(scfg.get_scalar("included_param_file", "") or "").strip()
+                        param_diffs.append(
+                            f"{bw.name}: bytes control '{kc.name}' payload equivalence unverified ({inc_p or 'include'})"
+                        )
+                elif ktype == "mixer":
+                    s_min = _parse_int_opt(scfg.get_scalar("min", ""))
+                    s_max = _parse_int_opt(scfg.get_scalar("max", ""))
+                    if s_min is not None and s_min != kc.min_val:
+                        param_diffs.append(f"{bw.name}: mixer '{kc.name}' min bin={kc.min_val} vs src={s_min}")
+                    if s_max is not None and s_max != kc.max_val:
+                        param_diffs.append(f"{bw.name}: mixer '{kc.name}' max bin={kc.max_val} vs src={s_max}")
+                    s_inv = str(scfg.get_scalar("invert", "") or "").strip().lower()
+                    if s_inv in ("true", "1", "false", "0"):
+                        if (s_inv in ("true", "1")) != bool(kc.invert):
+                            param_diffs.append(f"{bw.name}: mixer '{kc.name}' invert differs")
+                    if kc.scale_step > 0 or kc.scale_min != 0:
+                        tlv = scfg.get_child("Object.Base.tlv.scale") or scfg.get_child("Object.Base.tlv")
+                        scale_node = (tlv.get_child("Object.Base.scale") if tlv is not None else None) or tlv
+                        if scale_node is not None:
+                            st_min = _parse_int_opt(scale_node.get_scalar("min", ""))
+                            st_step = _parse_int_opt(scale_node.get_scalar("step", ""))
+                            if st_min is not None and st_min != kc.scale_min:
+                                param_diffs.append(f"{bw.name}: mixer '{kc.name}' tlv min bin={kc.scale_min} vs src={st_min}")
+                            if st_step is not None and st_step != kc.scale_step:
+                                param_diffs.append(f"{bw.name}: mixer '{kc.name}' tlv step bin={kc.scale_step} vs src={st_step}")
+                elif ktype == "enum" and kc.enum_texts:
+                    s_opts_raw = str(scfg.get_scalar("enum_options", "") or "").strip()
+                    if s_opts_raw:
+                        s_opts = [o.strip() for o in s_opts_raw.split(",") if o.strip()]
+                        if s_opts and s_opts != list(kc.enum_texts):
+                            param_diffs.append(f"{bw.name}: enum '{kc.name}' options differ")
+
+        # Compare input and output pin audio format parameters
+        for _io_dir, pin_fmts, block_key, pfx in (
             ("in", bw.input_pin_fmts, "Object.Base.input_audio_format", "in_"),
             ("out", bw.output_pin_fmts, "Object.Base.output_audio_format", "out_"),
         ):
@@ -709,7 +927,9 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
             b_chs = {pf.audio_fmt.channels_count for pf in pin_fmts if pf.audio_fmt.channels_count > 0}
             b_bds = {pf.audio_fmt.bit_depth for pf in pin_fmts if pf.audio_fmt.bit_depth > 0}
             b_vbds = {(pf.audio_fmt.valid_bit_depth or pf.audio_fmt.bit_depth) for pf in pin_fmts if (pf.audio_fmt.valid_bit_depth or pf.audio_fmt.bit_depth) > 0}
-            s_rates, s_chs, s_bds, s_vbds = _collect_src_pin_fmt_sets(sn.config.get_child(block_key), pfx)
+            b_stypes = {_stype_idx_map.get(pf.audio_fmt.s_type, str(pf.audio_fmt.s_type)) for pf in pin_fmts}
+            b_ils = {"non-interleaved" if pf.audio_fmt.interleaving_style == 1 else "interleaved" for pf in pin_fmts}
+            s_rates, s_chs, s_bds, s_vbds, s_stypes, s_ils = _collect_src_pin_fmt_sets(sn.config, block_key, pfx)
             if b_rates and s_rates and b_rates != s_rates:
                 param_diffs.append(f"{bw.name}: {pfx}rate bin={sorted(b_rates)} vs src={sorted(s_rates)}")
             if b_chs and s_chs and b_chs != s_chs:
@@ -718,6 +938,10 @@ def diff_binary_vs_source(tplg: _ipc4.TplgIpc4Topology, vm: GraphViewModel) -> T
                 param_diffs.append(f"{bw.name}: {pfx}bit_depth bin={sorted(b_bds)} vs src={sorted(s_bds)}")
             if b_vbds and s_vbds and b_vbds != s_vbds:
                 param_diffs.append(f"{bw.name}: {pfx}valid_bit_depth bin={sorted(b_vbds)} vs src={sorted(s_vbds)}")
+            if b_stypes and s_stypes and b_stypes != s_stypes:
+                param_diffs.append(f"{bw.name}: {pfx}sample_type bin={sorted(b_stypes)} vs src={sorted(s_stypes)}")
+            if b_ils and s_ils and b_ils != s_ils:
+                param_diffs.append(f"{bw.name}: {pfx}interleaving_style bin={sorted(b_ils)} vs src={sorted(s_ils)}")
 
     # Subtract a small tie-breaker penalty per parameter mismatch so exact 2ch/4ch variants outscore siblings
     score = max(0.0, score - min(10.0, 0.5 * len(param_diffs)))
@@ -1046,6 +1270,29 @@ def _fmt_to_ch_cfg(ch: int, ch_cfg_raw: int) -> str:
     return str(ch_cfg_raw)
 
 
+_SAMPLE_TYPE_NAMES: Dict[int, str] = {
+    0: "$SAMPLE_TYPE_MSB_INTEGER",
+    1: "$SAMPLE_TYPE_LSB_INTEGER",
+    2: "$SAMPLE_TYPE_SIGNED_INTEGER",
+    3: "$SAMPLE_TYPE_UNSIGNED_INTEGER",
+    4: "$SAMPLE_TYPE_FLOAT",
+    5: "$SAMPLE_TYPE_A_LAW",
+    6: "$SAMPLE_TYPE_MU_LAW",
+}
+
+
+def _fmt_sample_type_str(s_type: int) -> str:
+    return _SAMPLE_TYPE_NAMES.get(int(s_type), str(s_type))
+
+
+def _fmt_interleaving_str(style: int) -> str:
+    if int(style) == 0:
+        return "interleaved"
+    if int(style) == 1:
+        return "non-interleaved"
+    return str(style)
+
+
 def _populate_pin_formats_cfg(
     cfg: ConfigNode,
     key: str,
@@ -1071,6 +1318,8 @@ def _populate_pin_formats_cfg(
         item.set_scalar(f"{prefix}valid_bit_depth", str(vb), origin="instance")
         item.set_scalar(f"{prefix}ch_cfg", _fmt_to_ch_cfg(ch, af.ch_cfg), origin="instance")
         item.set_scalar(f"{prefix}ch_map", f"0x{af.ch_map:08x}", origin="instance")
+        item.set_scalar(f"{prefix}interleaving_style", _fmt_interleaving_str(af.interleaving_style), origin="instance")
+        item.set_scalar(f"{prefix}sample_type", _fmt_sample_type_str(af.s_type), origin="instance")
         if pf.buffer_size > 0:
             item.set_scalar(bs_key, str(pf.buffer_size), origin="instance")
         arr.children.append(item)
@@ -1273,10 +1522,10 @@ def build_graph_from_tplg(
     for w in tplg.widgets:
         if w.pipeline_id not in tplg.pipelines:
             continue
-        if w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_OUT, _ipc4.SND_SOC_TPLG_DAPM_DAI_IN) or ".capture" in w.name.lower():
+        if w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_OUT, _ipc4.SND_SOC_TPLG_DAPM_DAI_OUT) or ".capture" in w.name.lower():
             pipe_dir_hints[w.pipeline_id] = "capture"
         elif w.pipeline_id not in pipe_dir_hints and (
-            w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_IN, _ipc4.SND_SOC_TPLG_DAPM_DAI_OUT) or ".playback" in w.name.lower()
+            w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_AIF_IN, _ipc4.SND_SOC_TPLG_DAPM_DAI_IN) or ".playback" in w.name.lower()
         ):
             pipe_dir_hints[w.pipeline_id] = "playback"
 
@@ -1291,7 +1540,7 @@ def build_graph_from_tplg(
         pcfg.set_scalar("index", str(pid), origin="instance", is_constructor=True)
         pcfg.set_scalar("priority", str(pdesc.priority), origin="instance")
         pcfg.set_scalar("lp_mode", str(pdesc.lp_mode), origin="instance")
-        pcfg.set_scalar("core_id", str(pdesc.core_id), origin="instance")
+        pcfg.set_scalar("core", str(pdesc.core_id), origin="instance")
         pcfg.set_scalar("dynamic_pipeline", str(pdesc.dynamic_pipeline), origin="instance")
         if pdesc.period:
             pcfg.set_scalar("period", str(pdesc.period), origin="instance")
@@ -1549,7 +1798,7 @@ def build_graph_from_tplg(
             w_dir = (
                 "capture"
                 if (
-                    w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_DAI_IN, _ipc4.SND_SOC_TPLG_DAPM_AIF_OUT)
+                    w.orig_dapm_type in (_ipc4.SND_SOC_TPLG_DAPM_DAI_OUT, _ipc4.SND_SOC_TPLG_DAPM_AIF_OUT)
                     or ".capture" in w.name.lower()
                     or "capture" in w.stream_name.lower()
                 )
@@ -1557,6 +1806,7 @@ def build_graph_from_tplg(
             )
             dai_widget_hints[(dt_w.upper(), int(di_w))] = (w_dir, w.stream_name)
 
+    _daifmt_names = {1: "I2S", 4: "DSP_A", 5: "DSP_B"}
     for link in tplg.links:
         lnode = ConfigNode(key=f"Object.Dai.link.{link.link_id}", node_type="object", category_info="Binary Backend Link", origin="instance")
         lnode.set_scalar("id", str(link.link_id), origin="instance")
@@ -1573,15 +1823,44 @@ def build_graph_from_tplg(
             if h_sname and not link.name:
                 lnode.set_scalar("name", h_sname, origin="instance")
         if link.hw_configs:
-            hw0 = link.hw_configs[0]
-            if hw0.fsync_rate:
-                lnode.set_scalar("fsync_rate", str(hw0.fsync_rate), origin="instance")
-            if hw0.bclk_rate:
-                lnode.set_scalar("bclk_rate", str(hw0.bclk_rate), origin="instance")
-            if hw0.tdm_slots:
-                lnode.set_scalar("tdm_slots", str(hw0.tdm_slots), origin="instance")
-            if hw0.tdm_slot_width:
-                lnode.set_scalar("tdm_slot_width", str(hw0.tdm_slot_width), origin="instance")
+            lnode.set_scalar("default_hw_config_id", str(link.default_hw_config_id), origin="instance")
+            sel_hw = next(
+                (hc for hc in link.hw_configs if hc.config_id == link.default_hw_config_id),
+                link.hw_configs[0],
+            )
+            if sel_hw.fsync_rate:
+                lnode.set_scalar("fsync_rate", str(sel_hw.fsync_rate), origin="instance")
+            if sel_hw.bclk_rate:
+                lnode.set_scalar("bclk_rate", str(sel_hw.bclk_rate), origin="instance")
+            if sel_hw.tdm_slots:
+                lnode.set_scalar("tdm_slots", str(sel_hw.tdm_slots), origin="instance")
+            if sel_hw.tdm_slot_width:
+                lnode.set_scalar("tdm_slot_width", str(sel_hw.tdm_slot_width), origin="instance")
+            base_hw_name = link.name or f"link_{link.link_id}"
+            for hidx, hc in enumerate(link.hw_configs):
+                hc_node = ConfigNode(
+                    key=f'Object.Base.hw_config."{hidx + 1}"',
+                    node_type="object",
+                    category_info="Hardware Config",
+                    origin="instance",
+                )
+                hc_node.set_scalar("id", str(hc.config_id), origin="instance")
+                hc_name = base_hw_name if len(link.hw_configs) == 1 else f"{base_hw_name}_{hc.config_id}"
+                hc_node.set_scalar("name", hc_name, origin="instance")
+                fmt_name = _daifmt_names.get(hc.fmt & 0xF)
+                if fmt_name:
+                    hc_node.set_scalar("format", fmt_name, origin="instance")
+                if hc.mclk_rate:
+                    hc_node.set_scalar("mclk_freq", str(hc.mclk_rate), origin="instance")
+                if hc.bclk_rate:
+                    hc_node.set_scalar("bclk_freq", str(hc.bclk_rate), origin="instance")
+                if hc.fsync_rate:
+                    hc_node.set_scalar("fsync_freq", str(hc.fsync_rate), origin="instance")
+                if hc.tdm_slots:
+                    hc_node.set_scalar("tdm_slots", str(hc.tdm_slots), origin="instance")
+                if hc.tdm_slot_width:
+                    hc_node.set_scalar("tdm_slot_width", str(hc.tdm_slot_width), origin="instance")
+                lnode.children.append(hc_node)
         root_cfg.children.append(lnode)
 
     if ws is not None:
