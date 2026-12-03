@@ -261,6 +261,12 @@ class TestGraphAndRender(unittest.TestCase):
         self.assertTrue(ctl_opt.endswith("/ssh-%C"))
 
     def test_edge_texture_key_distinguishes_equal_length_traces(self) -> None:
+        from gi.repository import Gdk, Gtk
+
+        Gtk.init_check()
+        if Gdk.Display.get_default() is None:
+            self.skipTest("No GDK display available for GTK4 widget instantiation")
+
         snap = MachineAudioSnapshot(
             target_label="trace-key",
             card=SoundCardInfo(card_id=0, id="c0", driver="sof", name="c0", longname="c0", components=""),
