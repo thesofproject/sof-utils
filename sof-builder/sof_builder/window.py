@@ -51,6 +51,7 @@ from .serializer import (
     serialize_graph_for_save,
 )
 from .testbench import (
+    ComponentPerfItem,
     KcontrolTelemetryItem,
     SOF_CDEV_WIN_DEBUG,
     SOF_CDEV_WIN_FW_REGS,

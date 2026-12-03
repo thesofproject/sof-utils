@@ -21,7 +21,7 @@ import threading
 import time
 import wave
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import gi
 gi.require_version("Gdk", "4.0")
