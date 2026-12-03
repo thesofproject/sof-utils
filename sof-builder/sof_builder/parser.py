@@ -2091,6 +2091,10 @@ class Topology2Workspace:
                 wc = wspec["class_name"]
                 wi = str(wspec["instance"])
                 if wc == "pipeline":
+                    ov_pipe = list(wspec.get("stmts", [])) + widget_overrides.pop((wc, wi), [])
+                    if ov_pipe:
+                        self._apply_override_stmts_to_config(container_cfg, ov_pipe, local_defs)
+                        container_cfg.set_scalar("index", str(p_idx), origin="instance", is_constructor=True)
                     continue
                 combined_stmts = list(wspec["stmts"]) + widget_overrides.pop((wc, wi), [])
                 wnode = self._instantiate_widget_node(
@@ -2117,9 +2121,15 @@ class Topology2Workspace:
                     )
                 )
 
-        # Instantiate any additional widgets declared only in the pipeline instance
+        # Apply nested Object.Widget.pipeline scheduler overrides and instantiate remaining widgets
         for (wc, wi), ov_stmts in widget_overrides.items():
             if wc == "pipeline":
+                if ov_stmts:
+                    self._apply_override_stmts_to_config(container_cfg, ov_stmts, local_defs)
+                    container_cfg.set_scalar("index", str(p_idx), origin="instance", is_constructor=True)
+                    ov_dir = str(container_cfg.get_scalar("direction", "") or "").strip()
+                    if ov_dir in ("playback", "capture"):
+                        container.direction = ov_dir
                 continue
             wnode = self._instantiate_widget_node(
                 wclass=wc,
@@ -4034,6 +4044,7 @@ class Topology2Workspace:
                         if cat == "Widget":
                             self.processing_modules[cname] = cdef
                             vm = self.build_graph_for_module(cname)
+                            self._restore_manifest_metadata_from_lines(vm, text.splitlines()[:16])
                             vm.source_file = source_file
                             vm.dirty = True
                             return vm
@@ -4041,11 +4052,13 @@ class Topology2Workspace:
                             self.pipeline_classes[cname] = cdef
                             self._resolve_pipeline_inheritance()
                             vm = self.build_graph_for_pipeline(cname)
+                            self._restore_manifest_metadata_from_lines(vm, text.splitlines()[:16])
                             vm.source_file = source_file
                             vm.dirty = True
                             return vm
                         self.base_classes[f"{cat}.{cname}"] = cdef
                         vm = self.build_graph_for_base_class(f"{cat}.{cname}")
+                        self._restore_manifest_metadata_from_lines(vm, text.splitlines()[:16])
                         vm.source_file = source_file
                         vm.dirty = True
                         return vm
