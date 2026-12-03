@@ -1,0 +1,308 @@
+---
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Core CI checks for sof-utils:
+#   - python-tools          : py_compile, unittest suites, wheel install & CLI/import smoke tests
+#   - remote-server-linux   : GCC & Clang builds via Make, CMake, and -DNO_ALSA check
+#   - remote-server-android : Android NDK cross-compilation (arm64-v8a & x86_64)
+#   - packaging             : .deb & .rpm build, DESTDIR install/uninstall, dpkg install/remove
+
+name: CI
+
+# yamllint disable-line rule:truthy
+on:
+  push:
+    branches:
+      - 'main'
+  pull_request:
+    branches:
+      - 'main'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event_name }}-\
+          ${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+  cancel-in-progress: true
+
+jobs:
+  python-tools:
+    name: Python Tools (sof-builder, sof-ucm, sof-top)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python, GTK4, and desktop validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 \
+            python3-gi \
+            python3-gi-cairo \
+            python3-pip \
+            python3-setuptools \
+            python3-venv \
+            python3-wheel \
+            gir1.2-gtk-4.0 \
+            gir1.2-pango-1.0 \
+            desktop-file-utils \
+            xvfb
+
+      - name: Run make check (py_compile and unit tests)
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: xvfb-run -a make check
+
+      - name: Discover and run all Python unittest suites
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: |
+          set -euo pipefail
+          for test_dir in */tests; do
+            if [ -d "$test_dir" ]; then
+              tool_dir="${test_dir%/tests}"
+              echo "==> Running unit tests in ${tool_dir}"
+              (cd "$tool_dir" && xvfb-run -a python3 -B -m unittest discover -s tests -v)
+            fi
+          done
+
+      - name: Verify Python wheel packaging, isolated imports, and CLI entrypoints
+        run: |
+          set -euo pipefail
+          venv_dir="$(mktemp -d)"
+          trap 'rm -rf "$venv_dir"' EXIT
+          python3 -m venv --system-site-packages "$venv_dir"
+          "$venv_dir/bin/pip" install --no-deps --no-build-isolation \
+            ./sof-builder ./sof-ucm ./sof-top
+          (
+            cd /tmp
+            "$venv_dir/bin/sof-builder" --help >/dev/null
+            "$venv_dir/bin/sof-ucm" --help >/dev/null
+            "$venv_dir/bin/sof-top" --help >/dev/null
+            "$venv_dir/bin/sof-top-cli" --help >/dev/null
+            "$venv_dir/bin/python" - <<'PYEOF'
+          import sof_builder.model
+          import sof_builder.parser
+          import sof_builder.serializer
+          import sof_builder.tplg_ipc4
+          import sof_builder.compiler
+          import sof_builder.testbench
+          import sof_ucm.model
+          import sof_ucm.ucm_parser
+          import sof_ucm.ucm_serializer
+          import sof_ucm.tplg_loader
+          import sof_ucm.graph_builder
+          import sof_ucm.discovery
+          import backend
+          import widgets_cairo
+          print("All packaged Python modules imported cleanly")
+          PYEOF
+          )
+
+      - name: Validate .desktop files
+        run: |
+          set -euo pipefail
+          find . -maxdepth 3 -name '*.desktop' -print0 \
+            | xargs -0 -r desktop-file-validate
+
+  remote-server-linux:
+    name: Remote Server Linux (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            ninja-build \
+            libasound2-dev
+
+      - name: Build and smoke-test with Make
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          set -euo pipefail
+          make -C sof-remote-server CC="$COMPILER" WORK_DIR="$PWD" all
+          (./sof-remote-server/sof-remote -h 2>&1 || true) | grep -q "Usage:"
+          (./sof-remote-server/sof_remote_server -h 2>&1 || true) | grep -q "Usage:"
+          make -C sof-remote-server clean
+
+      - name: Build and smoke-test with CMake
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -S sof-remote-server -B build-remote-cmake \
+            -DCMAKE_C_COMPILER="$COMPILER"
+          cmake --build build-remote-cmake
+          (./build-remote-cmake/sof-remote -h 2>&1 || true) | grep -q "Usage:"
+          (./build-remote-cmake/sof_remote_server -h 2>&1 || true) | grep -q "Usage:"
+
+      - name: Verify -DNO_ALSA compilation
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          set -euo pipefail
+          "$COMPILER" -O2 -Wall -Wextra -DNO_ALSA -fsyntax-only \
+            sof-remote-server/sof_remote_server.c \
+            sof-remote-server/audio_backend_alsa.c \
+            sof-remote-server/audio_backend_tinyalsa.c \
+            sof-remote-server/audio_backend_compress.c \
+            sof-remote-server/dapm_inspector.c \
+            sof-remote-server/sof_remote_cli.c
+
+  remote-server-android:
+    name: Remote Server Android NDK Cross-Compile
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install CMake and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build file
+
+      - name: Cross-compile with Make (arm64-v8a and x86_64)
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_NDK_LATEST_HOME:-}"
+          test -d "${ANDROID_NDK_LATEST_HOME}"
+          for abi in arm64-v8a x86_64; do
+            echo "==> Building Android sof-remote-server for ${abi}"
+            make -C sof-remote-server \
+              WORK_DIR="$PWD" \
+              ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" \
+              ANDROID_ABI="$abi" \
+              ANDROID_API=34 \
+              android
+            file "sof-remote-server/build-android-${abi}/sof_remote_server"
+            file "sof-remote-server/build-android-${abi}/sof-remote"
+          done
+          file sof-remote-server/build-android-arm64-v8a/sof_remote_server | grep -q "ARM aarch64"
+          file sof-remote-server/build-android-x86_64/sof_remote_server | grep -q "x86-64"
+
+      - name: Cross-compile with CMake Android toolchain (arm64-v8a)
+        run: |
+          set -euo pipefail
+          toolchain="${ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
+          cmake -G Ninja -S sof-remote-server -B build-android-cmake \
+            -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-34
+          cmake --build build-android-cmake
+          file build-android-cmake/sof_remote_server | grep -q "ARM aarch64"
+          file build-android-cmake/sof-remote | grep -q "ARM aarch64"
+
+  packaging:
+    name: Packaging (.deb, .rpm, install/uninstall)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build, packaging, and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            libasound2-dev \
+            python3 \
+            python3-gi \
+            python3-gi-cairo \
+            gir1.2-gtk-4.0 \
+            gir1.2-pango-1.0 \
+            alsa-utils \
+            rpm \
+            rsync \
+            desktop-file-utils \
+            xvfb
+
+      - name: Build .deb and .rpm packages
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: |
+          set -euo pipefail
+          xvfb-run -a make WORK_DIR="$PWD" WITH_TESTBENCH=0 deb
+          xvfb-run -a make WORK_DIR="$PWD" WITH_TESTBENCH=0 RPMBUILD="rpmbuild --nodeps" rpm
+          dpkg-deb -I dist/sof-utils_*.deb
+          dpkg-deb -c dist/sof-utils_*.deb
+          rpm -qlp dist/sof-utils-*.rpm
+
+      - name: Verify DESTDIR install and clean uninstall
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          xvfb-run -a make WORK_DIR="$PWD" WITH_TESTBENCH=0 DESTDIR="$stage" PREFIX=/usr install
+          make WORK_DIR="$PWD" WITH_TESTBENCH=0 DESTDIR="$stage" PREFIX=/usr uninstall
+          leftover="$(find "$stage" -type f -o -type l)"
+          if [ -n "$leftover" ]; then
+            echo "ERROR: files left behind by make uninstall:"
+            echo "$leftover"
+            exit 1
+          fi
+
+      - name: Verify .deb system installation and clean removal
+        run: |
+          set -euo pipefail
+          sudo dpkg -i dist/sof-utils_*.deb
+          dpkg -s sof-utils
+          for bin in sof-builder sof-ucm sof-top sof-top-cli sof_remote_server sof-remote; do
+            test -x "/usr/bin/${bin}"
+          done
+          test -L /usr/bin/sof-remote-server
+          (
+            cd /tmp
+            /usr/bin/sof-builder --help >/dev/null
+            /usr/bin/sof-ucm --help >/dev/null
+            /usr/bin/sof-top --help >/dev/null
+            /usr/bin/sof-top-cli --help >/dev/null
+            (/usr/bin/sof-remote -h 2>&1 || true) | grep -q "Usage:"
+            (/usr/bin/sof_remote_server -h 2>&1 || true) | grep -q "Usage:"
+          )
+          desktop-file-validate /usr/share/applications/org.thesofproject.Sof*.desktop
+          sudo dpkg -r sof-utils
+          for bin in sof-builder sof-ucm sof-top sof-top-cli sof_remote_server \
+            sof-remote-server sof-remote; do
+            test ! -e "/usr/bin/${bin}"
+            test ! -L "/usr/bin/${bin}"
+          done
