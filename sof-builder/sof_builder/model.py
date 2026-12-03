@@ -277,6 +277,25 @@ class TplgClassDef:
     def full_name(self) -> str:
         return f"Class.{self.category}.{self.name}"
 
+    def clone(self) -> "TplgClassDef":
+        return TplgClassDef(
+            category=self.category,
+            name=self.name,
+            source_file=self.source_file,
+            rel_path=self.rel_path,
+            description=self.description,
+            attributes=dict(self.attributes),
+            defaults=dict(self.defaults),
+            constructor_attrs=list(self.constructor_attrs),
+            unique_attr=self.unique_attr,
+            extends_class=self.extends_class,
+            widgets=[dict(w) for w in self.widgets],
+            routes=[dict(r) for r in self.routes],
+            controls=[dict(c) for c in self.controls],
+            sub_objects=[s.clone() for s in self.sub_objects],
+            config_tree=self.config_tree.clone(),
+        )
+
 
 @dataclass
 class GraphPort:

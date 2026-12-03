@@ -1548,30 +1548,61 @@ class Topology2Workspace:
                 def_node.set_scalar(k, v, category_info="Define", origin="define")
         vm.root_config.children.append(def_node)
 
+        # Restore optional persisted binary manifest metadata embedded by serializer
+        conf_head_lines: List[str] = []
+        try:
+            with open(conf_path, "r", encoding="utf-8", errors="replace") as _mfh:
+                for _ in range(16):
+                    _ln = _mfh.readline()
+                    if not _ln:
+                        break
+                    conf_head_lines.append(_ln)
+        except OSError:
+            pass
+        self._restore_manifest_metadata_from_lines(vm, conf_head_lines)
+
         raw_routes: List[Tuple[Dict[str, str], Optional[int]]] = []
         top_widgets: List[Tuple[str, str, List[AstStmt]]] = []
 
-        # Temporarily apply inline Class.* definitions from expanded_stmts so file-local
-        # pipeline/widget classes (e.g., Class.Pipeline."custom-capture") override global scans.
-        saved_pipelines = dict(self.pipeline_classes)
-        saved_modules = dict(self.processing_modules)
-        saved_bases = dict(self.base_classes)
+        # Temporarily apply inline Class.* definitions against isolated copies so
+        # _resolve_pipeline_inheritance() never mutates globally scanned definitions.
+        saved_pipelines = self.pipeline_classes
+        saved_modules = self.processing_modules
+        saved_bases = self.base_classes
+        saved_all = self.all_classes
+        has_inline_cls = any(
+            st.stmt_type == "block" and st.key.startswith("Class.") for st in expanded_stmts
+        )
         inline_pipelines: List[str] = []
-        for st in expanded_stmts:
-            if st.stmt_type == "block" and st.key.startswith("Class."):
-                cparts = split_dotted_key(st.key)
-                if len(cparts) >= 3:
-                    cat, cname = cparts[1], cparts[2]
-                    cdef = self._build_class_def(cat, cname, st, conf_path, rel_path)
-                    if cat == "Pipeline":
-                        self.pipeline_classes[cname] = cdef
-                        inline_pipelines.append(cname)
-                    elif cat == "Widget":
-                        self.processing_modules[cname] = cdef
-                    else:
-                        self.base_classes[f"{cat}.{cname}"] = cdef
-        if inline_pipelines:
-            self._resolve_pipeline_inheritance()
+        if has_inline_cls:
+            self.pipeline_classes = {k: v.clone() for k, v in saved_pipelines.items()}
+            self.processing_modules = {k: v.clone() for k, v in saved_modules.items()}
+            self.base_classes = {k: v.clone() for k, v in saved_bases.items()}
+            self.all_classes = {
+                **{f"Pipeline.{k}": v for k, v in self.pipeline_classes.items()},
+                **{f"Widget.{k}": v for k, v in self.processing_modules.items()},
+                **self.base_classes,
+            }
+            for k, v in saved_all.items():
+                if k not in self.all_classes:
+                    self.all_classes[k] = v.clone()
+
+            for st in expanded_stmts:
+                if st.stmt_type == "block" and st.key.startswith("Class."):
+                    cparts = split_dotted_key(st.key)
+                    if len(cparts) >= 3:
+                        cat, cname = cparts[1], cparts[2]
+                        cdef = self._build_class_def(cat, cname, st, conf_path, rel_path)
+                        if cat == "Pipeline":
+                            self.pipeline_classes[cname] = cdef
+                            inline_pipelines.append(cname)
+                        elif cat == "Widget":
+                            self.processing_modules[cname] = cdef
+                        else:
+                            self.base_classes[f"{cat}.{cname}"] = cdef
+                        self.all_classes[f"{cat}.{cname}"] = cdef
+            if inline_pipelines:
+                self._resolve_pipeline_inheritance()
 
         try:
             # Process top-level Object.Pipeline, Object.Dai, Object.PCM, Object.Widget, Object.Base.route
@@ -1604,6 +1635,7 @@ class Topology2Workspace:
             self.pipeline_classes = saved_pipelines
             self.processing_modules = saved_modules
             self.base_classes = saved_bases
+            self.all_classes = saved_all
 
     def _finalize_topology_widgets_and_routes(
         self,
@@ -1895,12 +1927,48 @@ class Topology2Workspace:
         return var_name, var_val, matched, skipped
 
     @staticmethod
+    def _restore_manifest_metadata_from_lines(vm: GraphViewModel, lines: List[str]) -> None:
+        """Restore binary manifest ABI & source_tplg metadata from `# @sof-builder-manifest:` comments."""
+        for raw_ln in lines:
+            s_ln = raw_ln.strip()
+            if not s_ln.startswith("# @sof-builder-manifest:"):
+                continue
+            meta_payload = s_ln[len("# @sof-builder-manifest:"):].strip()
+            meta_kv: Dict[str, str] = {}
+            for tok in re.findall(r'([A-Za-z0-9_]+)=("[^"]*"|\S+)', meta_payload):
+                meta_kv[tok[0]] = tok[1].strip('"')
+            if meta_kv.get("source_tplg"):
+                vm.source_tplg = meta_kv["source_tplg"]
+            if any(k in meta_kv for k in ("sof_abi_bytes", "sof_abi", "ipc_protocol", "abi_version")):
+                mnode = vm.root_config.get_child("Object.Base.manifest")
+                if mnode is None:
+                    mnode = ConfigNode(
+                        key="Object.Base.manifest",
+                        node_type="object",
+                        category_info="SOF Binary ABI",
+                        origin="instance",
+                    )
+                    vm.root_config.children.append(mnode)
+                for mk in (
+                    "ipc_protocol",
+                    "sof_abi",
+                    "abi_version",
+                    "tplg_version",
+                    "sof_abi_bytes",
+                    "version_match",
+                    "source_workspace_abi",
+                ):
+                    if meta_kv.get(mk):
+                        mnode.set_scalar(mk, meta_kv[mk], origin="instance")
+
+    @staticmethod
     def _has_topology_objects(stmts: List[AstStmt]) -> bool:
         """Return True when statements instantiate topology Objects (Pipeline/Dai/PCM/Base/Widget) vs pure Class defs."""
+        skip_prefixes = ("Class.", "Define", "attributes", "constraints", "SubTreeCopy", "CombineArrays")
         for st in stmts:
             if st.key.startswith("Object."):
                 return True
-            if st.stmt_type == "block" and (st.key == "{}" or st.key.startswith("IncludeByKey.")):
+            if st.stmt_type in ("block", "array") and not st.key.startswith(skip_prefixes):
                 if Topology2Workspace._has_topology_objects(st.children):
                     return True
         return False
@@ -2311,6 +2379,9 @@ class Topology2Workspace:
                     else:
                         cfg.children.append(self._ast_to_config_node(ch, defines, origin="instance"))
                 dname = str(cfg.get_scalar("name", cfg.get_scalar("dai_index", idx)))
+                cfg.key = f"Object.Dai.{dai_class} ({dname})"
+                if not cfg.get_scalar("dai_type"):
+                    cfg.set_scalar("dai_type", dai_class, origin="default")
                 vm.root_config.children.append(cfg)
 
     def _process_topology_pcm_stmt(
@@ -3982,6 +4053,7 @@ class Topology2Workspace:
         # Evaluate as a multi-pipeline Function Topology or Monolithic Machine Topology
         self._ast_cache[eval_file] = stmts
         vm = self.build_graph_for_topology(eval_file, target_variant)
+        self._restore_manifest_metadata_from_lines(vm, text.splitlines()[:16])
         vm.source_file = source_file
         if fallback_view_kind in ("function_topology", "topology"):
             vm.view_kind = fallback_view_kind
