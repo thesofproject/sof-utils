@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Lines starting with '#' are comments.
+# Each line is a file pattern followed by one or more owners.
+# Order is important: the last matching pattern has the highest precedence.
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owner for everything in the repository
+*                       @lgirdwood
+
+# Co-ownership overrides
+/sof-testbench/         @lgirdwood @singalsu
