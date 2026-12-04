@@ -22,7 +22,7 @@ import os
 import sys
 import threading
 import time
-from typing import List, Optional
+from typing import List, Optional, Set
 
 # Ensure imports resolve from the directory containing sof-top even when invoked via symlink
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -46,6 +46,7 @@ from backend import (
     LocalCdevBackend,
     TelemetrySnapshot,
     build_backend_for_target as _build_backend_for_target,
+    emit_new_backend_notes,
     probe_local_sof_device,
     SOF_PM_OP_WAKE_HOLD,
     SOF_PM_OP_RELEASE_HOLD,
@@ -757,9 +758,8 @@ def run_headless_render(args: argparse.Namespace) -> int:
         return 1
 
     is_ro = bool(getattr(backend, "is_read_only", False))
-    conn_note = getattr(backend, "last_note", "") or getattr(backend, "last_error", "")
-    if conn_note:
-        print(f"WARNING: {conn_note}", file=sys.stderr)
+    seen_notes: Set[str] = set()
+    emit_new_backend_notes(backend, seen_notes)
     try:
         dash_r = UserDashboardRenderer()
         if args.wake and not is_ro:
@@ -777,6 +777,7 @@ def run_headless_render(args: argparse.Namespace) -> int:
         for _ in range(6):
             s = backend.poll_telemetry(force_full=True, wake_dsp=(args.wake and not is_ro))
             if s.connected:
+                emit_new_backend_notes(backend, seen_notes)
                 if valid_polls == 0 and s.pm_runtime_active and s.fw_state == 7 and not is_ro:
                     backend.set_perf_measurement_state(2)
                 snap = s

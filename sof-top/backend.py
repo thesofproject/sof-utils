@@ -18,9 +18,10 @@ import re
 import shlex
 import socket
 import struct
+import sys
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import dsp_clocks
 
@@ -1754,6 +1755,7 @@ class RemoteTcpBackend:
         self.is_read_only = False
         self.transport_label = f"Remote ({host}:{port})"
         self.last_error = ""
+        self.last_note = ""
 
     def connect(self) -> bool:
         self.close()
@@ -2992,7 +2994,18 @@ class LocalCdevBackend(RemoteTcpBackend):
                 )
                 return False
 
-        self.last_error = probe.get("reason") or "No local SOF kernel devices found"
+        if spec != "auto" and probe.get("has_cdev"):
+            target_desc = (
+                f"DebugFS path '{spec}'"
+                if spec.startswith("/")
+                else f"SysFS/DebugFS mode '{spec}'"
+            )
+            self.last_error = (
+                f"SOF {target_desc} unavailable (no SOF PCI/ALSA/DebugFS found); "
+                f"{cdev_default} is present — pass --local {cdev_default} or --local auto"
+            )
+        else:
+            self.last_error = probe.get("reason") or "No local SOF kernel devices found"
         return False
 
     def close(self):
@@ -3226,6 +3239,8 @@ class LocalCdevBackend(RemoteTcpBackend):
                 + struct.pack("<I", len(pmw2_win3))
                 + pmw2_win3[:8192].ljust(8192, b"\x00")
             )
+            self.last_note = self._connect_note
+            self.last_error = ""
             return self.parser.parse_composite_snapshot(raw_snap, wire_len=len(raw_snap))
         finally:
             if temp_hold:
@@ -3253,3 +3268,21 @@ def build_backend_for_target(target: str, default_port: int = SOF_NET_DEFAULT_PO
     else:
         host, port = t, default_port
     return RemoteTcpBackend(host, port)
+
+
+def emit_new_backend_notes(
+    backend: Any,
+    seen_notes: Set[str],
+    stream: Any = None,
+) -> None:
+    """Emit newly discovered non-fatal backend notices (e.g. polling permission warnings) once."""
+    note_str = str(getattr(backend, "last_note", "") or "").strip()
+    if not note_str:
+        return
+    new_parts: List[str] = []
+    for part in (p.strip() for p in note_str.split(";")):
+        if part and part not in seen_notes:
+            seen_notes.add(part)
+            new_parts.append(part)
+    if new_parts:
+        print(f"WARNING: {'; '.join(new_parts)}", file=(stream or sys.stderr))
