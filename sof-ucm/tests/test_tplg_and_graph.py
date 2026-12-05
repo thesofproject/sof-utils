@@ -32,9 +32,19 @@ from sof_ucm.model import (
     SoundCardInfo,
 )
 from sof_ucm.tplg_loader import (
+    SND_SOC_TPLG_DAPM_AIF_IN,
+    SND_SOC_TPLG_DAPM_AIF_OUT,
+    SND_SOC_TPLG_DAPM_DAI_IN,
+    SND_SOC_TPLG_DAPM_DAI_OUT,
+    SND_SOC_TPLG_DAPM_MIXER,
     SND_SOC_TPLG_MAGIC,
     SND_SOC_TPLG_TYPE_DAI_LINK,
     SND_SOC_TPLG_TYPE_PCM,
+    TplgPcmDesc,
+    TplgPipelineDesc,
+    TplgRouteDesc,
+    TplgTopology,
+    TplgWidgetDesc,
     parse_tplg_bytes,
     parse_tplg_file,
 )
@@ -227,6 +237,85 @@ class TestGraphAndRender(unittest.TestCase):
         for ep in eps:
             for port in ep.in_ports + ep.out_ports:
                 self.assertEqual(round(port.rel_x, 2), 0.0)
+
+    def test_pcm_and_endpoint_columns_align_without_crossings(self) -> None:
+        tplg = TplgTopology(
+            pipelines={pid: TplgPipelineDesc(pipeline_id=pid, name=f"pipeline.{pid}") for pid in (0, 1, 10, 15, 20, 50)},
+            pcms=[
+                TplgPcmDesc(pcm_id=0, name="Jack Out", playback_stream_name="Jack Out", playback_host_name="host-copier.0.playback"),
+                TplgPcmDesc(pcm_id=2, name="Speaker", playback_stream_name="Speaker", playback_host_name="host-copier.2.playback"),
+                TplgPcmDesc(pcm_id=5, name="HDMI1", playback_stream_name="HDMI1", playback_host_name="host-copier.5.playback"),
+                TplgPcmDesc(pcm_id=31, name="Deepbuffer", playback_stream_name="Deepbuffer", playback_host_name="host-copier.31.playback"),
+                TplgPcmDesc(pcm_id=1, name="Jack In", capture_stream_name="Jack In", capture_host_name="host-copier.1.capture"),
+            ],
+            widgets=[
+                TplgWidgetDesc(comp_id=1, pipeline_id=0, dapm_type=SND_SOC_TPLG_DAPM_AIF_IN, name="host-copier.0.playback", stream_name="Jack Out"),
+                TplgWidgetDesc(comp_id=2, pipeline_id=15, dapm_type=SND_SOC_TPLG_DAPM_AIF_IN, name="host-copier.31.playback", stream_name="Deepbuffer"),
+                TplgWidgetDesc(comp_id=3, pipeline_id=1, dapm_type=SND_SOC_TPLG_DAPM_MIXER, name="mixer.1.1"),
+                TplgWidgetDesc(comp_id=4, pipeline_id=1, dapm_type=SND_SOC_TPLG_DAPM_DAI_IN, name="dai-copier.0"),
+                TplgWidgetDesc(comp_id=5, pipeline_id=20, dapm_type=SND_SOC_TPLG_DAPM_AIF_IN, name="host-copier.2.playback", stream_name="Speaker"),
+                TplgWidgetDesc(comp_id=6, pipeline_id=20, dapm_type=SND_SOC_TPLG_DAPM_DAI_IN, name="dai-copier.2"),
+                TplgWidgetDesc(comp_id=7, pipeline_id=50, dapm_type=SND_SOC_TPLG_DAPM_AIF_IN, name="host-copier.5.playback", stream_name="HDMI1"),
+                TplgWidgetDesc(comp_id=8, pipeline_id=50, dapm_type=SND_SOC_TPLG_DAPM_DAI_IN, name="dai-copier.5"),
+                TplgWidgetDesc(comp_id=9, pipeline_id=10, dapm_type=SND_SOC_TPLG_DAPM_AIF_OUT, name="host-copier.1.capture", stream_name="Jack In"),
+                TplgWidgetDesc(comp_id=10, pipeline_id=10, dapm_type=SND_SOC_TPLG_DAPM_DAI_OUT, name="dai-copier.1"),
+            ],
+            routes=[
+                TplgRouteDesc(source_name="host-copier.0.playback", sink_name="mixer.1.1"),
+                TplgRouteDesc(source_name="host-copier.31.playback", sink_name="mixer.1.1"),
+                TplgRouteDesc(source_name="mixer.1.1", sink_name="dai-copier.0"),
+                TplgRouteDesc(source_name="host-copier.2.playback", sink_name="dai-copier.2"),
+                TplgRouteDesc(source_name="host-copier.5.playback", sink_name="dai-copier.5"),
+                TplgRouteDesc(source_name="dai-copier.1", sink_name="host-copier.1.capture"),
+            ],
+        )
+        snap = MachineAudioSnapshot(
+            target_label="test-align",
+            card=SoundCardInfo(card_id=0, id="sofsdw", driver="sof-soundwire", name="sof-soundwire", longname="wcl", components=""),
+            pcms=[
+                PcmDeviceInfo(card_id=0, device_id=0, direction="playback", id="Jack Out", name="Jack Out"),
+                PcmDeviceInfo(card_id=0, device_id=2, direction="playback", id="Speaker", name="Speaker"),
+                PcmDeviceInfo(card_id=0, device_id=5, direction="playback", id="HDMI1", name="HDMI1"),
+                PcmDeviceInfo(card_id=0, device_id=31, direction="playback", id="Deepbuffer", name="Deepbuffer"),
+                PcmDeviceInfo(card_id=0, device_id=1, direction="capture", id="Jack In", name="Jack In"),
+            ],
+            tplg=tplg,
+            tplg_available=True,
+            dapm_widgets=[
+                DapmWidgetInfo(name="rt722 HP", component="sdw0", widget_type="hp"),
+                DapmWidgetInfo(name="rt722 SPK", component="sdw0", widget_type="spk"),
+                DapmWidgetInfo(name="rt722 MIC2", component="sdw0", widget_type="mic"),
+                DapmWidgetInfo(name="Headphone", component="card", widget_type="hp"),
+                DapmWidgetInfo(name="Speaker", component="card", widget_type="spk"),
+                DapmWidgetInfo(name="HDMI Out", component="ehdaudio0D2", widget_type="output"),
+                DapmWidgetInfo(name="Headset Mic", component="card", widget_type="mic"),
+            ],
+            dapm_edges=[
+                DapmEdgeInfo(src_name="dai-copier.0", src_comp="0000:00:1f.3", dst_name="rt722 HP", dst_comp="sdw0"),
+                DapmEdgeInfo(src_name="rt722 HP", src_comp="sdw0", dst_name="Headphone", dst_comp="card"),
+                DapmEdgeInfo(src_name="dai-copier.2", src_comp="0000:00:1f.3", dst_name="rt722 SPK", dst_comp="sdw0"),
+                DapmEdgeInfo(src_name="rt722 SPK", src_comp="sdw0", dst_name="Speaker", dst_comp="card"),
+                DapmEdgeInfo(src_name="dai-copier.5", src_comp="0000:00:1f.3", dst_name="HDMI Out", dst_comp="ehdaudio0D2"),
+                DapmEdgeInfo(src_name="Headset Mic", src_comp="card", dst_name="rt722 MIC2", dst_comp="sdw0"),
+                DapmEdgeInfo(src_name="rt722 MIC2", src_comp="sdw0", dst_name="dai-copier.1", dst_comp="0000:00:1f.3"),
+            ],
+            dapm_available=True,
+        )
+        vm = build_end_to_end_graph(snap)
+        layout_end_to_end_graph(vm)
+        # Codec pins feeding card transducers must be demoted to Codec, not Endpoint
+        self.assertEqual(vm.nodes["dapm:sdw0:rt722 HP"].class_category, "Codec")
+        self.assertEqual(vm.nodes["dapm:sdw0:rt722 SPK"].class_category, "Codec")
+        self.assertEqual(vm.nodes["dapm:sdw0:rt722 MIC2"].class_category, "Codec")
+        self.assertEqual(vm.nodes["dapm:card:Headphone"].class_category, "Endpoint")
+        self.assertEqual(vm.nodes["dapm:card:Speaker"].class_category, "Endpoint")
+        self.assertEqual(vm.nodes["dapm:card:Headset Mic"].class_category, "Endpoint")
+        # Playback Deepbuffer (PCM31) shares mixer.1.1 with PCM0, so it must stay adjacent above Speaker (PCM2)
+        self.assertLess(vm.nodes["pcm:playback:31"].y, vm.nodes["pcm:playback:2"].y)
+        self.assertLess(vm.nodes["pcm:playback:2"].y, vm.nodes["pcm:playback:5"].y)
+        # All playback endpoints precede capture Headset Mic vertically
+        self.assertLess(vm.nodes["dapm:card:Headphone"].y, vm.nodes["dapm:card:Speaker"].y)
+        self.assertLess(vm.nodes["dapm:card:Speaker"].y, vm.nodes["dapm:card:Headset Mic"].y)
 
     def test_tplg_multi_link_and_bounds_safety(self) -> None:
         def make_hdr(hdr_type: int, payload: bytes, count: int = 1) -> bytes:
