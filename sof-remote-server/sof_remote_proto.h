@@ -257,6 +257,7 @@ enum sof_net_opcode {
 	SOF_NET_OP_KCTL_LIST		= 0x0074,
 	SOF_NET_OP_KCTL_GET		= 0x0075,
 	SOF_NET_OP_KCTL_SET		= 0x0076,
+	SOF_NET_OP_FS_MODULES		= 0x0077,
 };
 
 /* Selectable Userspace Audio API Backend */
@@ -1107,6 +1108,50 @@ struct sof_net_kctl_io_rsp {
 	struct sof_net_kctl_info info;
 	uint32_t bytes_len;
 	uint8_t  bytes_data[512];
+} __attribute__((packed));
+
+/* -------------------------------------------------------------------------
+ * SOF_NET_OP_FS_MODULES (0x0077): Host/DUT Filesystem Firmware & LLEXT Scan
+ * -------------------------------------------------------------------------
+ */
+#define SOF_NET_FS_MOD_FL_ALL_VERSIONS	(1U << 0)
+#define SOF_FS_MOD_SRC_RI		0U
+#define SOF_FS_MOD_SRC_LLEXT		1U
+
+struct sof_net_fs_modules_req {
+	uint32_t flags;
+	char     version_filter[32];
+	char     extra_dir[256];
+} __attribute__((packed));
+
+struct sof_net_fs_modules_hdr {
+	uint32_t num_files;
+	uint32_t num_modules;
+	char     active_fw_path[128];
+	char     active_fw_name[64];
+	char     active_lib_path[128];
+	char     active_fw_version[32];
+	char     available_versions[256];
+} __attribute__((packed));
+
+struct sof_net_fs_module_entry {
+	char     name[16];
+	char     uuid[40];
+	char     fw_version[32];
+	char     mod_api_version[16];
+	char     file_path[256];
+	uint8_t  source_kind;
+	uint8_t  has_uuid_symlink;
+	uint8_t  load_type;
+	uint8_t  domain_bits;
+	uint8_t  user_mode;
+	uint8_t  lib_code;
+	uint8_t  reserved[2];
+	uint32_t entry_index;
+	uint32_t fw_image_flags;
+	uint16_t instance_max_count;
+	uint16_t instance_bss_size;
+	uint32_t affinity_mask;
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------

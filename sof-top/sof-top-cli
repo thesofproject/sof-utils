@@ -37,6 +37,8 @@ from backend import (
     compute_sram_segment_metrics,
     emit_new_backend_notes,
     probe_local_sof_device,
+    reconcile_module_inventory,
+    scan_fs_modules,
 )
 
 
@@ -402,6 +404,8 @@ def _is_active_row(section: str, row: Dict[str, Any]) -> bool:
         if row.get("flags", 0) & 1:
             return False
         return row.get("cpu_load_pct", 0.0) > 0.0 or row.get("total_exec_kcycles", 0) > 0
+    if section == "modules":
+        return bool(row.get("in_dsp", False))
     return True
 
 
@@ -583,6 +587,69 @@ def format_text(
     return "\n\n".join(blocks)
 
 
+def format_modules_inventory_text(inv: Dict[str, Any], raw: bool = False) -> str:
+    """Format reconciled FS + DSP-resident module inventory cleanly for terminal display."""
+    if raw:
+        return "\n".join(str(m.get("name", "")) for m in inv.get("modules", []))
+
+    summ = inv.get("summary") or {}
+    blocks: List[str] = []
+    fw_path = inv.get("active_fw_path") or "-"
+    fw_name = inv.get("active_fw_name") or "-"
+    lib_path = inv.get("active_lib_path") or "-"
+    avail_v = ", ".join(inv.get("available_versions") or []) or "none"
+    req_v = inv.get("requested_version") or "all"
+    dsp_st = inv.get("dsp_status") or ("available" if inv.get("dsp_available") else "unavailable")
+
+    lines = [
+        f"=== SOF MODULE INVENTORY | Active FW: {fw_path}/{fw_name} | Libs: {lib_path} ===",
+        f"  DSP Query : {dsp_st}",
+        f"  FS Filter : version={req_v} | Available FS versions: {avail_v} | Files parsed: {inv.get('files_count', 0)}",
+        (
+            f"  Counts    : total={summ.get('total', 0)} | "
+            f"FS={summ.get('fs_total', 0)} (builtin={summ.get('fs_builtin', 0)}, llext={summ.get('fs_llext', 0)}) | "
+            f"DSP={summ.get('dsp_total', 0)} (matched={summ.get('resident_matched', 0)}, "
+            f"fs_only={summ.get('fs_only', 0)}, dsp_only={summ.get('dsp_only', 0)}, libs={summ.get('dsp_libraries', 0)})"
+        ),
+    ]
+    blocks.append("\n".join(lines))
+
+    libs = inv.get("libraries") or []
+    if libs:
+        lib_rows = [
+            {
+                "lib_id": lib.get("lib_id", 0),
+                "name": lib.get("name", ""),
+                "version": lib.get("version", ""),
+                "entries": lib.get("num_module_entries", 0),
+            }
+            for lib in libs
+        ]
+        blocks.append("\n".join(_format_table("DSP LIBRARIES", lib_rows, explicit=True)))
+
+    mod_rows: List[Dict[str, Any]] = []
+    for m in inv.get("modules", []):
+        mid = m.get("module_id")
+        mod_id_s = f"0x{mid:04x}" if isinstance(mid, int) else "-"
+        sym_s = "yes" if m.get("uuid_symlink") else ("-" if m.get("source") != "llext" else "no")
+        mod_rows.append(
+            {
+                "name": m.get("name", ""),
+                "uuid": m.get("uuid", ""),
+                "source": m.get("source", ""),
+                "where": m.get("location", ""),
+                "mod_id": mod_id_s,
+                "fw_ver": m.get("fw_version", "") or "-",
+                "api_ver": m.get("mod_api_version", "") or "-",
+                "dom": m.get("domain", "") or "-",
+                "symlink": sym_s,
+                "library_or_file": m.get("library_name") or m.get("fs_path") or "-",
+            }
+        )
+    blocks.append("\n".join(_format_table("MODULES", mod_rows, explicit=True)))
+    return "\n\n".join(blocks)
+
+
 def format_kv(payload: Dict[str, Any], raw: bool = False) -> str:
     if raw:
         ok, scalar = _unwrap_single_scalar(payload)
@@ -663,6 +730,30 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("-o", "--output", default="-", help="Output file path (default: '-' stdout)")
     ap.add_argument("--card-id", type=int, default=0, help="ALSA card index when selecting -e audio (default: 0)")
     ap.add_argument("--list-elements", action="store_true", help="List selectable elements/fields and exit")
+    ap.add_argument(
+        "--modules",
+        nargs="?",
+        const="all",
+        choices=("all", "fs", "dsp"),
+        default="",
+        help="List available SOF modules (all=FS+DSP reconciled, fs=filesystem .ri/.llext, dsp=live DSP-resident)",
+    )
+    ap.add_argument(
+        "--sof-version",
+        default="",
+        help="Filter FS module listing by SOF firmware version (exact or prefix, e.g. 2.15 or 2.15.99.1)",
+    )
+    ap.add_argument(
+        "--fw-dir",
+        action="append",
+        default=[],
+        help="Additional firmware/LLEXT directory or .ri/.llext file to scan for --modules (repeatable)",
+    )
+    ap.add_argument(
+        "--all-versions",
+        action="store_true",
+        help="Scan all SOF firmware/library directories under /lib/firmware/intel when listing modules",
+    )
     return ap.parse_args(argv)
 
 
@@ -678,6 +769,90 @@ def _resolve_target(args: argparse.Namespace) -> Tuple[Optional[str], Optional[s
     return None, str(probe.get("reason") or "No local SOF device detected")
 
 
+def _run_modules_cmd(args: argparse.Namespace, filters: Sequence[Tuple[str, str]]) -> int:
+    """Execute `--modules [all|fs|dsp]` query cleanly over remote TCP, local CDEV, or local FS."""
+    def _emit_err(msg: str) -> int:
+        if args.format in ("json", "jsonl"):
+            print(json.dumps({"error": msg}), file=sys.stderr)
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    target, probe_err = _resolve_target(args)
+    inv: Optional[Dict[str, Any]] = None
+    backend = None
+    seen_notes: Set[str] = set()
+
+    if target is None:
+        if args.modules == "dsp" or args.local:
+            msg = f"{probe_err}. Pass --host HOST[:PORT] or --local."
+            return _emit_err(msg)
+        # Local filesystem-only scan works even with no SOF DSP device attached
+        fs_inv = scan_fs_modules(
+            extra_dirs=args.fw_dir,
+            sof_version=args.sof_version,
+            include_all_versions=args.all_versions or bool(args.sof_version),
+        )
+        fs_inv["supported"] = True
+        inv = reconcile_module_inventory(
+            fs_inv,
+            {
+                "dsp_available": False,
+                "dsp_status": probe_err or "no local SOF device detected",
+                "libraries": [],
+                "modules": [],
+            },
+        )
+    else:
+        backend = build_backend_for_target(target, args.port)
+        if not backend.connect():
+            err = getattr(backend, "last_error", "") or "connection failed"
+            return _emit_err(f"Failed to connect to {target}: {err}")
+        emit_new_backend_notes(backend, seen_notes)
+        try:
+            inv = backend.query_module_inventory(
+                scope=args.modules,
+                sof_version=args.sof_version,
+                extra_dirs=args.fw_dir,
+                wake_dsp=bool(args.wake or args.hold_d0),
+                include_all_versions=args.all_versions,
+            )
+            emit_new_backend_notes(backend, seen_notes)
+        finally:
+            backend.close()
+
+    assert inv is not None
+    filtered = apply_filters(
+        {"modules": inv.get("modules", [])},
+        filters,
+        active_only=args.active_only,
+    )
+    inv["modules"] = filtered.get("modules", [])
+    inv["matched_count"] = len(inv["modules"])
+
+    out_fh = sys.stdout
+    close_out = False
+    if args.output and args.output != "-":
+        out_fh = open(args.output, "w", encoding="utf-8")
+        close_out = True
+
+    try:
+        if args.format == "json":
+            out_fh.write(json.dumps(inv, indent=2) + "\n")
+        elif args.format == "jsonl":
+            for mod in inv["modules"]:
+                out_fh.write(json.dumps(mod, separators=(",", ":")) + "\n")
+        elif args.format == "kv":
+            out_fh.write(format_kv(inv, raw=args.raw) + "\n")
+        else:
+            out_fh.write(format_modules_inventory_text(inv, raw=args.raw) + "\n")
+        out_fh.flush()
+    finally:
+        if close_out:
+            out_fh.close()
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     # Keep SIGPIPE ignored (Python default) so BrokenPipeError triggers finally cleanup
 
@@ -689,6 +864,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     try:
+        if args.modules:
+            filters = parse_filters(args.filter)
+            return _run_modules_cmd(args, filters)
         selectors = expand_selectors(args.select)
         for s in selectors:
             _validate_selector_root(s.split(".", 1)[0])
