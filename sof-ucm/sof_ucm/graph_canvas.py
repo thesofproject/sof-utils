@@ -53,7 +53,12 @@ NODE_BORDER_NORMAL = (0.30, 0.35, 0.44, 0.90)
 NODE_BORDER_SELECTED = (0.35, 0.78, 1.00, 1.00)
 NODE_BORDER_POWERED = (0.22, 0.74, 0.97, 0.88)
 NODE_BORDER_UCM = (0.18, 0.92, 0.62, 0.96)
+NODE_BORDER_STREAM_ACTIVE = (0.98, 0.24, 0.24, 1.00)
 NODE_SHADOW_SELECTED = (0.20, 0.68, 1.00, 0.42)
+NODE_SHADOW_ACTIVE = (0.96, 0.16, 0.16, 0.48)
+NODE_HDR_LIVE = (0.82, 0.12, 0.15, 1.00)
+NODE_BODY_LIVE = (0.28, 0.08, 0.10, 0.96)
+LIVE_PILL_BG = (0.92, 0.12, 0.14, 1.00)
 TEXT_WHITE = (0.95, 0.97, 1.00, 1.0)
 TEXT_MUTED = (0.68, 0.74, 0.82, 1.0)
 BADGE_BG = (0.18, 0.22, 0.30, 0.95)
@@ -65,6 +70,7 @@ PORT_OUT_COLOR = (0.98, 0.68, 0.26, 1.0)
 EDGE_INTRA_COLOR = (0.52, 0.78, 0.96, 0.88)
 EDGE_INTER_COLOR = (0.98, 0.68, 0.28, 0.94)
 EDGE_ACTIVE_COLOR = (0.22, 0.94, 0.64, 0.98)
+EDGE_LIVE_COLOR = (0.98, 0.26, 0.26, 0.98)
 EDGE_MUTED_COLOR = (0.35, 0.40, 0.50, 0.36)
 
 
@@ -270,7 +276,9 @@ class UcmCanvasRenderer:
 
         if is_sel:
             col, lw = NODE_BORDER_SELECTED, 3.0
-        elif edge.is_ucm_highlighted or edge.is_active:
+        elif edge.is_active:
+            col, lw = EDGE_LIVE_COLOR, 2.8
+        elif edge.is_ucm_highlighted:
             col, lw = EDGE_ACTIVE_COLOR, 2.6
         elif dimmed:
             col, lw = EDGE_MUTED_COLOR, 1.4
@@ -403,9 +411,13 @@ class UcmCanvasRenderer:
         hdr_col = _with_alpha(hdr_col, alpha)
         body_col = _with_alpha(body_col, alpha)
 
-        if is_selected:
+        if node.stream_active and node.class_category != "Control":
+            hdr_col = _with_alpha(NODE_HDR_LIVE, alpha)
+            body_col = _with_alpha(NODE_BODY_LIVE, alpha)
+
+        if is_selected or node.stream_active:
             _cairo_rounded_rect(cr, node.x - 4.0, node.y - 4.0, node.width + 8.0, node.height + 8.0, 12.0)
-            cr.set_source_rgba(*NODE_SHADOW_SELECTED)
+            cr.set_source_rgba(*(NODE_SHADOW_ACTIVE if node.stream_active else NODE_SHADOW_SELECTED))
             cr.fill()
 
         if node.class_category == "Control":
@@ -430,6 +442,8 @@ class UcmCanvasRenderer:
             bcol, bw = (0.98, 0.78, 0.18, 1.0), 2.2
         elif is_selected:
             bcol, bw = NODE_BORDER_SELECTED, 2.2
+        elif node.stream_active:
+            bcol, bw = NODE_BORDER_STREAM_ACTIVE, 2.6
         elif is_ucm:
             bcol, bw = NODE_BORDER_UCM, 2.2
         elif node.powered:
@@ -443,7 +457,7 @@ class UcmCanvasRenderer:
         cr.stroke()
 
         title_txt = node.title
-        max_chars = max(14, int((node.width - 28.0) / 7.2))
+        max_chars = max(12, int((node.width - (68.0 if node.stream_active else 28.0)) / 7.2))
         if len(title_txt) > max_chars:
             title_txt = title_txt[:max_chars - 1] + "…"
         self._draw_text(
@@ -455,6 +469,11 @@ class UcmCanvasRenderer:
             bold=True,
             color=_with_alpha(TEXT_WHITE, alpha),
         )
+        if node.stream_active:
+            _cairo_rounded_rect(cr, node.x + node.width - 42.0, node.y + 5.0, 34.0, 15.0, 4.0)
+            cr.set_source_rgba(*_with_alpha(LIVE_PILL_BG, alpha))
+            cr.fill()
+            self._draw_text(cr, "LIVE", node.x + node.width - 37.0, node.y + 7.0, size_pt=6.8, bold=True, color=TEXT_WHITE)
 
         if node.has_error or node.has_warning:
             bc = (0.92, 0.14, 0.18, 1.0) if node.has_error else (0.95, 0.72, 0.10, 1.0)
@@ -678,6 +697,7 @@ class UcmGraphCanvas(Gtk.Widget):
         on_bind_kcontrol_to_ucm: Optional[Callable[[KcontrolInfo, str], None]] = None,
         on_bind_pcm_to_ucm: Optional[Callable[[GraphNode, str], None]] = None,
         on_trace_node: Optional[Callable[[GraphNode], None]] = None,
+        on_pcm_action: Optional[Callable[[GraphNode, str], None]] = None,
     ):
         super().__init__()
         self.set_hexpand(True)
@@ -691,6 +711,7 @@ class UcmGraphCanvas(Gtk.Widget):
         self.on_bind_kcontrol_to_ucm = on_bind_kcontrol_to_ucm
         self.on_bind_pcm_to_ucm = on_bind_pcm_to_ucm
         self.on_trace_node = on_trace_node
+        self.on_pcm_action = on_pcm_action
 
         self._drag_mode: str = "none"
         self._drag_start_screen: Tuple[float, float] = (0.0, 0.0)
@@ -722,7 +743,26 @@ class UcmGraphCanvas(Gtk.Widget):
         self._cursor_cache: Dict[str, Optional[Gdk.Cursor]] = {}
         self._active_cursor_name: Optional[str] = None
 
+        # Live monitoring pulse animation state
+        self.live_monitoring: bool = True
+        self._live_anim_phase: float = 0.0
+
         self._setup_controllers()
+
+    def has_live_streams(self) -> bool:
+        vm = self.renderer.vm
+        if not vm:
+            return False
+        return any(e.is_active for e in vm.edges) or any(
+            n.stream_active for n in vm.nodes.values() if n.class_category != "Control"
+        )
+
+    def advance_live_animation(self, step: float = 0.045) -> bool:
+        if not self.live_monitoring or not self.has_live_streams():
+            return False
+        self._live_anim_phase = (self._live_anim_phase + step) % 1.0
+        self.queue_draw()
+        return True
 
     def _set_canvas_cursor(self, name: Optional[str]) -> None:
         if name == self._active_cursor_name:
@@ -1018,6 +1058,12 @@ class UcmGraphCanvas(Gtk.Widget):
         if self.on_trace_node:
             add_action("Trace End-to-End Path Through Node", lambda: self.on_trace_node(node))
 
+        if node.class_category == "PCM" and node.pcm_info and not node.pcm_info.is_compress and self.on_pcm_action:
+            if node.pcm_info.direction == "playback":
+                add_action("▶ Play / Stop Sine Wave on PCM", lambda: self.on_pcm_action(node, "toggle"))
+            else:
+                add_action("● Start / Stop Capture to WAV on PCM", lambda: self.on_pcm_action(node, "toggle"))
+
         if node.class_category == "PCM" and self.on_bind_pcm_to_ucm:
             add_action(f"Assign {node.direction.title()}PCM to Selected UCM Device", lambda: self.on_bind_pcm_to_ucm(node, "pcm"))
 
@@ -1227,6 +1273,8 @@ class UcmGraphCanvas(Gtk.Widget):
 
         # 2. Edges & kcontrol connectors (cached Cairo texture -> single GPU quad during pan/zoom)
         self._snapshot_edge_layer(snapshot, vm)
+        if self.live_monitoring:
+            self._snapshot_active_edge_pulses(snapshot, vm, wx0, wy0, wx1, wy1)
         if self.renderer.zoom >= 0.35:
             for edge in vm.edges:
                 if edge.control_name:
@@ -1295,6 +1343,42 @@ class UcmGraphCanvas(Gtk.Widget):
         snapshot.append_layout(lyt, _gdk_rgba(TEXT_WHITE))
         snapshot.restore()
 
+    def _snapshot_active_edge_pulses(
+        self,
+        snapshot: Gtk.Snapshot,
+        vm: UcmGraphViewModel,
+        wx0: float,
+        wy0: float,
+        wx1: float,
+        wy1: float,
+    ) -> None:
+        halo_c = _gdk_rgba((0.98, 0.24, 0.24, 0.44))
+        core_c = _gdk_rgba((1.00, 0.90, 0.90, 0.98))
+        phase = self._live_anim_phase
+        for edge in vm.edges:
+            if not edge.is_active:
+                continue
+            u = vm.nodes.get(edge.source_node)
+            v = vm.nodes.get(edge.sink_node)
+            if not u or not v:
+                continue
+            sx, sy = _get_port_world(u, edge.source_port, "out")
+            ex, ey = _get_port_world(v, edge.sink_port, "in")
+            if max(sx, ex) + 60.0 < wx0 or min(sx, ex) - 60.0 > wx1 or max(sy, ey) + 40.0 < wy0 or min(sy, ey) - 40.0 > wy1:
+                continue
+            dx = max(42.0, abs(ex - sx) * 0.45)
+            sign_out = -1.0 if (sx <= u.x + 1.0) else 1.0
+            sign_in = 1.0 if (ex >= v.x + v.width - 1.0) else -1.0
+            c1x, c1y = sx + dx * sign_out, sy
+            c2x, c2y = ex + dx * sign_in, ey
+            for k in range(3):
+                t = (phase + k / 3.0) % 1.0
+                mt = 1.0 - t
+                px = (mt ** 3) * sx + 3.0 * (mt ** 2) * t * c1x + 3.0 * mt * (t ** 2) * c2x + (t ** 3) * ex
+                py = (mt ** 3) * sy + 3.0 * (mt ** 2) * t * c1y + 3.0 * mt * (t ** 2) * c2y + (t ** 3) * ey
+                self._snapshot_circle(snapshot, px, py, 6.2, halo_c)
+                self._snapshot_circle(snapshot, px, py, 3.2, core_c)
+
     def _snapshot_circle(self, snapshot: Gtk.Snapshot, cx: float, cy: float, radius: float, color: Gdk.RGBA) -> None:
         rect = Graphene.Rect.alloc()
         rect.init(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
@@ -1313,6 +1397,7 @@ class UcmGraphCanvas(Gtk.Widget):
             vm.has_active_trace,
             frozenset(vm.highlighted_edge_ids),
             frozenset(vm.highlighted_node_ids),
+            frozenset(e.id for e in vm.edges if e.is_active),
             sel_node,
             sel_edge,
         )
@@ -1354,7 +1439,9 @@ class UcmGraphCanvas(Gtk.Widget):
             is_sel = edge.id == sel_edge
             if is_sel:
                 col, lw = NODE_BORDER_SELECTED, 3.0
-            elif edge.is_ucm_highlighted or edge.is_active:
+            elif edge.is_active:
+                col, lw = EDGE_LIVE_COLOR, 2.8
+            elif edge.is_ucm_highlighted:
                 col, lw = EDGE_ACTIVE_COLOR, 2.6
             elif dimmed:
                 col, lw = EDGE_MUTED_COLOR, 1.4
@@ -1473,7 +1560,9 @@ class UcmGraphCanvas(Gtk.Widget):
         is_sel = edge.id == self.renderer.selected_edge_id
         if is_sel:
             col = NODE_BORDER_SELECTED
-        elif edge.is_ucm_highlighted or edge.is_active:
+        elif edge.is_active:
+            col = EDGE_LIVE_COLOR
+        elif edge.is_ucm_highlighted:
             col = EDGE_ACTIVE_COLOR
         elif dimmed:
             col = EDGE_MUTED_COLOR
@@ -1587,14 +1676,18 @@ class UcmGraphCanvas(Gtk.Widget):
         hdr_col, body_col = CATEGORY_COLORS.get(node.category, CATEGORY_COLORS["widget"])
         hdr_col = _with_alpha(hdr_col, alpha)
         body_col = _with_alpha(body_col, alpha)
+        if node.stream_active and node.class_category != "Control":
+            hdr_col = _with_alpha(NODE_HDR_LIVE, alpha)
+            body_col = _with_alpha(NODE_BODY_LIVE, alpha)
 
-        if is_selected:
+        if is_selected or node.stream_active:
             grect = Graphene.Rect.alloc()
             grect.init(node.x - 4.0, node.y - 4.0, node.width + 8.0, node.height + 8.0)
             grr = Gsk.RoundedRect()
             grr.init_from_rect(grect, 12.0)
             snapshot.push_rounded_clip(grr)
-            snapshot.append_color(_gdk_rgba(NODE_SHADOW_SELECTED), grect)
+            glow_col = NODE_SHADOW_ACTIVE if node.stream_active else NODE_SHADOW_SELECTED
+            snapshot.append_color(_gdk_rgba(glow_col), grect)
             snapshot.pop()
 
         if node.class_category == "Control":
@@ -1619,6 +1712,8 @@ class UcmGraphCanvas(Gtk.Widget):
             bcol, bw = (0.98, 0.78, 0.18, 1.0), 2.2
         elif is_selected:
             bcol, bw = NODE_BORDER_SELECTED, 2.2
+        elif node.stream_active:
+            bcol, bw = NODE_BORDER_STREAM_ACTIVE, 2.6
         elif is_ucm:
             bcol, bw = NODE_BORDER_UCM, 2.2
         elif node.powered:
@@ -1631,7 +1726,7 @@ class UcmGraphCanvas(Gtk.Widget):
         # Skip tiny text layouts when zoomed way out for ultra-fast overview panning
         if self.renderer.zoom >= 0.22:
             title_txt = node.title
-            max_chars = max(14, int((node.width - 28.0) / 7.2))
+            max_chars = max(12, int((node.width - (68.0 if node.stream_active else 28.0)) / 7.2))
             if len(title_txt) > max_chars:
                 title_txt = title_txt[:max_chars - 1] + "…"
             t_lyt = self._get_pango_layout(title_txt, 9.0, True)
@@ -1641,6 +1736,21 @@ class UcmGraphCanvas(Gtk.Widget):
             snapshot.translate(pt)
             snapshot.append_layout(t_lyt, _gdk_rgba(_with_alpha(TEXT_WHITE, alpha)))
             snapshot.restore()
+
+            if node.stream_active and self.renderer.zoom >= 0.30:
+                lrect = Graphene.Rect.alloc()
+                lrect.init(node.x + node.width - 42.0, node.y + 5.0, 34.0, 15.0)
+                lrr = Gsk.RoundedRect()
+                lrr.init_from_rect(lrect, 4.0)
+                snapshot.push_rounded_clip(lrr)
+                snapshot.append_color(_gdk_rgba(_with_alpha(LIVE_PILL_BG, alpha)), lrect)
+                snapshot.pop()
+                l_lyt = self._get_pango_layout("LIVE", 6.8, True)
+                snapshot.save()
+                pt.init(node.x + node.width - 37.0, node.y + 6.5)
+                snapshot.translate(pt)
+                snapshot.append_layout(l_lyt, _gdk_rgba(TEXT_WHITE))
+                snapshot.restore()
 
             if node.has_error or node.has_warning:
                 bc = (0.92, 0.14, 0.18, 1.0) if node.has_error else (0.95, 0.72, 0.10, 1.0)
@@ -1884,7 +1994,17 @@ class UcmGraphCanvas(Gtk.Widget):
         trace_txt = ""
         if vm and vm.active_ucm_devices:
             trace_txt = f"  •  UCM Active: {', '.join(sorted(vm.active_ucm_devices))}"
-        hud_txt = f"{title}  •  {zoom_pct}%{trace_txt}  •  Scroll=Zoom | Drag=Pan | F=Fit"
+        live_txt = ""
+        has_live = False
+        if self.live_monitoring and vm:
+            act_pcms = [n for n in vm.nodes.values() if n.class_category == "PCM" and n.stream_active]
+            act_eps = [n for n in vm.nodes.values() if n.class_category == "Endpoint" and n.stream_active]
+            if act_pcms or act_eps:
+                has_live = True
+                live_txt = f"  •  LIVE: {len(act_pcms)} PCM -> {len(act_eps)} Endpoint"
+            else:
+                live_txt = "  •  LIVE: Idle"
+        hud_txt = f"{title}  •  {zoom_pct}%{live_txt}{trace_txt}  •  Scroll=Zoom | Drag=Pan | F=Fit"
 
         lyt = self._get_pango_layout(hud_txt, 8.5, True)
         _, ext = lyt.get_pixel_extents()
@@ -1896,10 +2016,12 @@ class UcmGraphCanvas(Gtk.Widget):
         rr = Gsk.RoundedRect()
         rr.init_from_rect(rect, 6.0)
         snapshot.push_rounded_clip(rr)
-        snapshot.append_color(_gdk_rgba((0.08, 0.11, 0.16, 0.88)), rect)
+        hud_bg = (0.22, 0.08, 0.10, 0.92) if has_live else (0.08, 0.11, 0.16, 0.88)
+        snapshot.append_color(_gdk_rgba(hud_bg), rect)
         snapshot.pop()
-        bcol = _gdk_rgba((0.26, 0.34, 0.48, 0.90))
-        snapshot.append_border(rr, [1.0, 1.0, 1.0, 1.0], [bcol, bcol, bcol, bcol])
+        bcol = _gdk_rgba((0.96, 0.24, 0.24, 0.95) if has_live else (0.26, 0.34, 0.48, 0.90))
+        bw_px = 1.6 if has_live else 1.0
+        snapshot.append_border(rr, [bw_px, bw_px, bw_px, bw_px], [bcol, bcol, bcol, bcol])
 
         snapshot.save()
         pt = Graphene.Point.alloc()
