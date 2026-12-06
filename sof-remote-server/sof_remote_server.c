@@ -1216,6 +1216,130 @@ static uint8_t g_cached_fw_mods_tlv[4096];
 static uint32_t g_cached_fw_mods_len;
 static bool g_cached_fw_mods_loaded;
 
+static inline uint16_t rd_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t rd_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t rd_le64(const uint8_t *p)
+{
+	return (uint64_t)rd_le32(p) | (((uint64_t)rd_le32(p + 4)) << 32);
+}
+
+static bool find_am1_header(const uint8_t *buf, size_t len, uint32_t *out_off,
+			    uint32_t *out_hdr_len, uint32_t *out_num_entries,
+			    uint32_t *out_fw_flags, char *out_ver, size_t ver_cap)
+{
+	for (size_t pos = 0; pos + 52 <= len; pos += 4) {
+		if (memcmp(buf + pos, "$AM1", 4) != 0)
+			continue;
+		uint32_t hlen = rd_le32(buf + pos + 4);
+		uint32_t fw_flags = rd_le32(buf + pos + 20);
+		uint32_t nmod = rd_le32(buf + pos + 36);
+		if (hlen < 52U || hlen > 4096U || nmod == 0 || nmod > 512U)
+			continue;
+		size_t step_off = pos + hlen;
+		if (step_off + (size_t)nmod * 116U > len)
+			continue;
+		if (memcmp(buf + step_off, "$AME", 4) != 0)
+			continue;
+		if (out_off)
+			*out_off = (uint32_t)pos;
+		if (out_hdr_len)
+			*out_hdr_len = hlen;
+		if (out_num_entries)
+			*out_num_entries = nmod;
+		if (out_fw_flags)
+			*out_fw_flags = fw_flags;
+		if (out_ver && ver_cap > 0) {
+			uint16_t maj = rd_le16(buf + pos + 28);
+			uint16_t min_v = rd_le16(buf + pos + 30);
+			uint16_t hot = rd_le16(buf + pos + 32);
+			uint16_t bld = rd_le16(buf + pos + 34);
+			snprintf(out_ver, ver_cap, "%u.%u.%u.%u", maj, min_v, hot, bld);
+		}
+		return true;
+	}
+	return false;
+}
+
+static void parse_llext_mod_buildinfo_c(const uint8_t *buf, size_t len,
+					size_t elf_hint, char *out_ver, size_t cap)
+{
+	out_ver[0] = '\0';
+	for (size_t pos = (elf_hint + 3U) & ~3U; pos + 64 <= len; pos += 4) {
+		if (memcmp(buf + pos, "\x7f" "ELF", 4) != 0 || buf[pos + 5] != 1)
+			continue;
+		uint8_t ei_class = buf[pos + 4];
+		uint64_t shoff = 0;
+		uint16_t ehsize = 0, shentsz = 0, shnum = 0, shstrndx = 0;
+		if (ei_class == 1) {
+			shoff = rd_le32(buf + pos + 32);
+			ehsize = rd_le16(buf + pos + 40);
+			shentsz = rd_le16(buf + pos + 46);
+			shnum = rd_le16(buf + pos + 48);
+			shstrndx = rd_le16(buf + pos + 50);
+			if (ehsize < 52U || shentsz < 40U)
+				continue;
+		} else if (ei_class == 2) {
+			shoff = rd_le64(buf + pos + 40);
+			ehsize = rd_le16(buf + pos + 52);
+			shentsz = rd_le16(buf + pos + 58);
+			shnum = rd_le16(buf + pos + 60);
+			shstrndx = rd_le16(buf + pos + 62);
+			if (ehsize < 64U || shentsz < 64U)
+				continue;
+		} else {
+			continue;
+		}
+		if (!shoff || !shnum || shnum >= 4096U || shstrndx >= shnum)
+			continue;
+		if (shoff + (uint64_t)shnum * shentsz > len - pos)
+			continue;
+		const uint8_t *str_sh = buf + pos + shoff + (size_t)shstrndx * shentsz;
+		uint64_t str_off = (ei_class == 1) ? rd_le32(str_sh + 16) : rd_le64(str_sh + 24);
+		uint64_t str_sz = (ei_class == 1) ? rd_le32(str_sh + 20) : rd_le64(str_sh + 32);
+		if (str_off + str_sz > len - pos || str_sz > 1024U * 1024U)
+			continue;
+		const char *shstr = (const char *)(buf + pos + str_off);
+		for (uint16_t i = 0; i < shnum; i++) {
+			const uint8_t *sh = buf + pos + shoff + (size_t)i * shentsz;
+			uint32_t nm_off = rd_le32(sh);
+			if (nm_off >= str_sz)
+				continue;
+			char sec_name[64];
+			size_t max_cpy = (size_t)(str_sz - nm_off);
+			if (max_cpy >= sizeof(sec_name))
+				max_cpy = sizeof(sec_name) - 1;
+			memcpy(sec_name, shstr + nm_off, max_cpy);
+			sec_name[max_cpy] = '\0';
+			if (strcmp(sec_name, ".mod_buildinfo") != 0 &&
+			    strcmp(sec_name, ".buildinfo") != 0)
+				continue;
+			uint64_t s_off = (ei_class == 1) ? rd_le32(sh + 16) : rd_le64(sh + 24);
+			uint64_t s_sz = (ei_class == 1) ? rd_le32(sh + 20) : rd_le64(sh + 32);
+			if (s_sz >= 8 && s_off + 8 <= len - pos) {
+				uint32_t fmt = rd_le32(buf + pos + s_off);
+				uint32_t ver = rd_le32(buf + pos + s_off + 4);
+				if (fmt == 0x80000000U) {
+					snprintf(out_ver, cap, "%u.%u.%u",
+						 (ver >> 20) & 0x3FFU,
+						 (ver >> 10) & 0x3FFU,
+						 ver & 0x3FFU);
+					return;
+				}
+			}
+		}
+		return;
+	}
+}
+
 static void synthesize_modules_info_from_fw(struct sof_net_telem_snapshot *snap)
 {
 	if (snap->flags_present & SOF_TELEM_FL_MODULES_INFO_TLV)
@@ -1234,30 +1358,34 @@ static void synthesize_modules_info_from_fw(struct sof_net_telem_snapshot *snap)
 		read_file_first_line("/d/sof/fw_profile/fw_name",
 				     fw_name, sizeof(fw_name));
 
-		char candidates[10][256];
+		char candidates[12][256];
 		snprintf(candidates[0], sizeof(candidates[0]),
 			 "/lib/firmware/%s/%s", fw_dir, fw_name);
 		snprintf(candidates[1], sizeof(candidates[1]),
 			 "/vendor/firmware/%s/%s", fw_dir, fw_name);
 		snprintf(candidates[2], sizeof(candidates[2]),
-			 "/lib/firmware/intel/sof-ipc4/ptl/%s", fw_name);
+			 "/lib/firmware/%s/community/%s", fw_dir, fw_name);
 		snprintf(candidates[3], sizeof(candidates[3]),
-			 "/vendor/firmware/intel/sof-ipc4/ptl/%s", fw_name);
+			 "/vendor/firmware/%s/community/%s", fw_dir, fw_name);
 		snprintf(candidates[4], sizeof(candidates[4]),
-			 "/lib/firmware/intel/sof-ipc4/wcl/%s", fw_name);
+			 "/lib/firmware/intel/sof-ipc4/ptl/%s", fw_name);
 		snprintf(candidates[5], sizeof(candidates[5]),
-			 "/vendor/firmware/intel/sof-ipc4/wcl/%s", fw_name);
+			 "/vendor/firmware/intel/sof-ipc4/ptl/%s", fw_name);
 		snprintf(candidates[6], sizeof(candidates[6]),
-			 "/lib/firmware/intel/sof-ipc4/arl/%s", fw_name);
+			 "/lib/firmware/intel/sof-ipc4/wcl/%s", fw_name);
 		snprintf(candidates[7], sizeof(candidates[7]),
-			 "/vendor/firmware/intel/sof-ipc4/arl/%s", fw_name);
+			 "/vendor/firmware/intel/sof-ipc4/wcl/%s", fw_name);
 		snprintf(candidates[8], sizeof(candidates[8]),
-			 "/lib/firmware/intel/sof-ipc4/tgl/%s", fw_name);
+			 "/lib/firmware/intel/sof-ipc4/arl/%s", fw_name);
 		snprintf(candidates[9], sizeof(candidates[9]),
+			 "/vendor/firmware/intel/sof-ipc4/arl/%s", fw_name);
+		snprintf(candidates[10], sizeof(candidates[10]),
+			 "/lib/firmware/intel/sof-ipc4/tgl/%s", fw_name);
+		snprintf(candidates[11], sizeof(candidates[11]),
 			 "/vendor/firmware/intel/sof-ipc4/tgl/%s", fw_name);
 
 		FILE *fp = NULL;
-		for (int i = 0; i < 10 && !fp; i++)
+		for (int i = 0; i < 12 && !fp; i++)
 			fp = fopen(candidates[i], "rb");
 
 		if (fp) {
@@ -1269,22 +1397,43 @@ static void synthesize_modules_info_from_fw(struct sof_net_telem_snapshot *snap)
 				if (fw_buf && fread(fw_buf, 1, (size_t)fsz, fp) == (size_t)fsz) {
 					uint32_t mod_cnt = 0;
 					uint32_t out_off = 4;
-					for (long pos = 0; pos + 116 <= fsz && mod_cnt < 34; pos += 4) {
-						if (memcmp(fw_buf + pos, "$AME", 4) == 0 &&
-						    fw_buf[pos + 4] >= 'A' && fw_buf[pos + 4] <= 'Z') {
-							if (out_off + 116 <= sizeof(g_cached_fw_mods_tlv)) {
-								uint16_t rt_mod_id = (uint16_t)mod_cnt;
-								uint16_t rt_state = 2U; /* MODULE_INITIALIZED */
-								memcpy(g_cached_fw_mods_tlv + out_off,
-								       fw_buf + pos, 116);
-								memcpy(g_cached_fw_mods_tlv + out_off,
-								       &rt_mod_id, 2);
-								memcpy(g_cached_fw_mods_tlv + out_off + 2,
-								       &rt_state, 2);
-								out_off += 116;
-								mod_cnt++;
+					uint32_t am1_off = 0, hlen = 0, nmod = 0;
+					if (find_am1_header(fw_buf, (size_t)fsz, &am1_off,
+							    &hlen, &nmod, NULL, NULL, 0)) {
+						size_t step_off = (size_t)am1_off + hlen;
+						for (uint32_t idx = 0; idx < nmod &&
+						     out_off + 116U <= sizeof(g_cached_fw_mods_tlv);
+						     idx++) {
+							const uint8_t *src = fw_buf + step_off +
+									     (size_t)idx * 116U;
+							uint16_t rt_mod_id = (uint16_t)idx;
+							uint16_t rt_state = 2U;
+							memcpy(g_cached_fw_mods_tlv + out_off, src, 116U);
+							memcpy(g_cached_fw_mods_tlv + out_off,
+							       &rt_mod_id, 2);
+							memcpy(g_cached_fw_mods_tlv + out_off + 2,
+							       &rt_state, 2);
+							out_off += 116U;
+							mod_cnt++;
+						}
+					} else {
+						for (long pos = 0; pos + 116 <= fsz && mod_cnt < 35; pos += 4) {
+							if (memcmp(fw_buf + pos, "$AME", 4) == 0 &&
+							    fw_buf[pos + 4] >= 'A' && fw_buf[pos + 4] <= 'Z') {
+								if (out_off + 116 <= sizeof(g_cached_fw_mods_tlv)) {
+									uint16_t rt_mod_id = (uint16_t)mod_cnt;
+									uint16_t rt_state = 2U;
+									memcpy(g_cached_fw_mods_tlv + out_off,
+									       fw_buf + pos, 116);
+									memcpy(g_cached_fw_mods_tlv + out_off,
+									       &rt_mod_id, 2);
+									memcpy(g_cached_fw_mods_tlv + out_off + 2,
+									       &rt_state, 2);
+									out_off += 116;
+									mod_cnt++;
+								}
+								pos += 112;
 							}
-							pos += 112;
 						}
 					}
 					if (mod_cnt > 0) {
@@ -1934,6 +2083,380 @@ static int handle_telem_snapshot(int sock, int cdev_fd, uint32_t req_id,
 			     snap, send_sz);
 	free(snap);
 	return ret;
+}
+
+/* -------------------------------------------------------------------------
+ * Filesystem Firmware & LLEXT Manifest Scanner (SOF_NET_OP_FS_MODULES)
+ * -------------------------------------------------------------------------
+ */
+#define FS_MOD_MAX_FILES 512
+#define FS_MOD_MAX_DIRS  256
+
+struct fs_mod_file_alias {
+	char real_path[PATH_MAX];
+	char display_path[256];
+	bool has_uuid_symlink;
+};
+
+struct fs_mod_scan_ctx {
+	struct fs_mod_file_alias files[FS_MOD_MAX_FILES];
+	size_t num_files;
+	char seen_dirs[FS_MOD_MAX_DIRS][PATH_MAX];
+	size_t num_dirs;
+};
+
+static bool is_hex_str(const char *s, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		char c = s[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+		      (c >= 'A' && c <= 'F')))
+			return false;
+	}
+	return true;
+}
+
+static bool is_uuid_bin_name(const char *name)
+{
+	/* XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX.bin (40 chars) */
+	if (!name || strlen(name) != 40U)
+		return false;
+	return is_hex_str(name, 8) && name[8] == '-' &&
+	       is_hex_str(name + 9, 4) && name[13] == '-' &&
+	       is_hex_str(name + 14, 4) && name[18] == '-' &&
+	       is_hex_str(name + 19, 4) && name[23] == '-' &&
+	       is_hex_str(name + 24, 12) && strcmp(name + 36, ".bin") == 0;
+}
+
+static bool ends_with_str(const char *s, const char *sfx)
+{
+	size_t sl = strlen(s);
+	size_t xl = strlen(sfx);
+	return sl >= xl && strcmp(s + sl - xl, sfx) == 0;
+}
+
+static bool fs_version_matches(const char *actual, const char *filter)
+{
+	if (!filter || !filter[0])
+		return true;
+	const char *f = (filter[0] == 'v' || filter[0] == 'V') ? filter + 1 : filter;
+	if (!f[0])
+		return true;
+	size_t flen = strlen(f);
+	return strncmp(actual, f, flen) == 0 &&
+	       (actual[flen] == '\0' || actual[flen] == '.');
+}
+
+static void format_sof_uuid_str(const uint8_t *raw16, char *out, size_t cap)
+{
+	uint32_t d1 = rd_le32(raw16);
+	uint16_t d2 = rd_le16(raw16 + 4);
+	uint16_t d3 = rd_le16(raw16 + 6);
+	snprintf(out, cap,
+		 "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+		 d1, d2, d3, raw16[8], raw16[9],
+		 raw16[10], raw16[11], raw16[12], raw16[13], raw16[14], raw16[15]);
+}
+
+static void fs_mod_record_file(struct fs_mod_scan_ctx *ctx, const char *path,
+			       bool force_kind)
+{
+	const char *base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+	bool uuid_bin = is_uuid_bin_name(base);
+	if (!force_kind && !uuid_bin && !ends_with_str(base, ".ri") &&
+	    !ends_with_str(base, ".llext"))
+		return;
+
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return;
+
+	char real_p[PATH_MAX];
+	if (!realpath(path, real_p))
+		return;
+
+	for (size_t i = 0; i < ctx->num_files; i++) {
+		if (strcmp(ctx->files[i].real_path, real_p) == 0) {
+			if (uuid_bin)
+				ctx->files[i].has_uuid_symlink = true;
+			else if (is_uuid_bin_name(
+					strrchr(ctx->files[i].display_path, '/')
+					? strrchr(ctx->files[i].display_path, '/') + 1
+					: ctx->files[i].display_path))
+				snprintf(ctx->files[i].display_path,
+					 sizeof(ctx->files[i].display_path),
+					 "%.255s", path);
+			return;
+		}
+	}
+	if (ctx->num_files >= FS_MOD_MAX_FILES)
+		return;
+	struct fs_mod_file_alias *fa = &ctx->files[ctx->num_files++];
+	snprintf(fa->real_path, sizeof(fa->real_path), "%s", real_p);
+	snprintf(fa->display_path, sizeof(fa->display_path), "%.255s",
+		 uuid_bin ? real_p : path);
+	fa->has_uuid_symlink = uuid_bin;
+}
+
+static void fs_mod_walk_dir(struct fs_mod_scan_ctx *ctx, const char *dir_path,
+			    int depth)
+{
+	if (!dir_path || !dir_path[0] || depth < 0)
+		return;
+	char real_d[PATH_MAX];
+	if (!realpath(dir_path, real_d))
+		return;
+	for (size_t i = 0; i < ctx->num_dirs; i++) {
+		if (strcmp(ctx->seen_dirs[i], real_d) == 0)
+			return;
+	}
+	if (ctx->num_dirs >= FS_MOD_MAX_DIRS)
+		return;
+	snprintf(ctx->seen_dirs[ctx->num_dirs++], PATH_MAX, "%s", real_d);
+
+	DIR *d = opendir(dir_path);
+	if (!d)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+			continue;
+		char child[PATH_MAX];
+		snprintf(child, sizeof(child), "%.*s/%.*s",
+			 (int)(PATH_MAX / 2), dir_path,
+			 (int)(PATH_MAX / 2 - 2), de->d_name);
+		struct stat st;
+		if (stat(child, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			if (depth > 0)
+				fs_mod_walk_dir(ctx, child, depth - 1);
+		} else if (S_ISREG(st.st_mode)) {
+			fs_mod_record_file(ctx, child, false);
+		}
+	}
+	closedir(d);
+}
+
+static int handle_fs_modules_rpc(int sock, uint32_t req_id,
+				 const uint8_t *req_buf, uint32_t req_len)
+{
+	struct sof_net_fs_modules_req req;
+	memset(&req, 0, sizeof(req));
+	if (req_buf && req_len > 0) {
+		size_t cpy = req_len < sizeof(req) ? req_len : sizeof(req);
+		memcpy(&req, req_buf, cpy);
+	}
+	req.version_filter[sizeof(req.version_filter) - 1] = '\0';
+	req.extra_dir[sizeof(req.extra_dir) - 1] = '\0';
+
+	char active_fw_path[128] = "";
+	char active_fw_name[64] = "";
+	char active_lib_path[128] = "";
+	read_file_first_line("/sys/kernel/debug/sof/fw_profile/fw_path",
+			     active_fw_path, sizeof(active_fw_path));
+	if (!active_fw_path[0])
+		read_file_first_line("/d/sof/fw_profile/fw_path",
+				     active_fw_path, sizeof(active_fw_path));
+	read_file_first_line("/sys/kernel/debug/sof/fw_profile/fw_name",
+			     active_fw_name, sizeof(active_fw_name));
+	if (!active_fw_name[0])
+		read_file_first_line("/d/sof/fw_profile/fw_name",
+				     active_fw_name, sizeof(active_fw_name));
+	read_file_first_line("/sys/kernel/debug/sof/fw_profile/fw_lib_path",
+			     active_lib_path, sizeof(active_lib_path));
+	if (!active_lib_path[0])
+		read_file_first_line("/d/sof/fw_profile/fw_lib_path",
+				     active_lib_path, sizeof(active_lib_path));
+
+	struct fs_mod_scan_ctx *ctx = calloc(1, sizeof(*ctx));
+	if (!ctx)
+		return send_reply(sock, SOF_NET_OP_FS_MODULES, req_id, -ENOMEM, NULL, 0);
+
+	if (req.extra_dir[0]) {
+		struct stat st;
+		if (stat(req.extra_dir, &st) == 0 && S_ISREG(st.st_mode))
+			fs_mod_record_file(ctx, req.extra_dir, true);
+		else
+			fs_mod_walk_dir(ctx, req.extra_dir, 4);
+	} else {
+		const char *bases[2] = { "/lib/firmware", "/vendor/firmware" };
+		for (int b = 0; b < 2; b++) {
+			char tmp[512];
+			if (active_fw_path[0] && active_fw_name[0]) {
+				snprintf(tmp, sizeof(tmp), "%s/%s/%s",
+					 bases[b], active_fw_path, active_fw_name);
+				fs_mod_record_file(ctx, tmp, false);
+				snprintf(tmp, sizeof(tmp), "%s/%s/community/%s",
+					 bases[b], active_fw_path, active_fw_name);
+				fs_mod_record_file(ctx, tmp, false);
+			}
+			if (active_fw_path[0]) {
+				snprintf(tmp, sizeof(tmp), "%s/%s", bases[b], active_fw_path);
+				fs_mod_walk_dir(ctx, tmp, 3);
+			}
+			if (active_lib_path[0]) {
+				snprintf(tmp, sizeof(tmp), "%s/%s", bases[b], active_lib_path);
+				fs_mod_walk_dir(ctx, tmp, 3);
+			}
+		}
+
+		if ((req.flags & SOF_NET_FS_MOD_FL_ALL_VERSIONS) ||
+		    req.version_filter[0] ||
+		    (!active_fw_path[0] && !active_lib_path[0])) {
+			const char *ibases[2] = { "/lib/firmware/intel", "/vendor/firmware/intel" };
+			for (int b = 0; b < 2; b++) {
+				DIR *d = opendir(ibases[b]);
+				if (!d)
+					continue;
+				struct dirent *de;
+				while ((de = readdir(d)) != NULL) {
+					if (strncmp(de->d_name, "sof", 3) != 0)
+						continue;
+					char tmp[512];
+					snprintf(tmp, sizeof(tmp), "%s/%.*s",
+						 ibases[b], 200, de->d_name);
+					fs_mod_walk_dir(ctx, tmp, 4);
+				}
+				closedir(d);
+			}
+		}
+	}
+
+	uint32_t cap = 128;
+	uint32_t out_count = 0;
+	uint32_t parsed_files = 0;
+	struct sof_net_fs_module_entry *entries =
+		calloc(cap, sizeof(struct sof_net_fs_module_entry));
+	if (!entries) {
+		free(ctx);
+		return send_reply(sock, SOF_NET_OP_FS_MODULES, req_id, -ENOMEM, NULL, 0);
+	}
+
+	char avail_vers[256] = "";
+	char active_fw_ver[32] = "";
+
+	for (size_t fi = 0; fi < ctx->num_files; fi++) {
+		FILE *fp = fopen(ctx->files[fi].real_path, "rb");
+		if (!fp)
+			continue;
+		fseek(fp, 0, SEEK_END);
+		long fsz = ftell(fp);
+		fseek(fp, 0, SEEK_SET);
+		if (fsz <= 0 || fsz > 32L * 1024 * 1024) {
+			fclose(fp);
+			continue;
+		}
+		uint8_t *buf = malloc((size_t)fsz);
+		if (!buf || fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+			free(buf);
+			fclose(fp);
+			continue;
+		}
+		fclose(fp);
+
+		uint32_t am1_off = 0, hlen = 0, nmod = 0, fw_flags = 0;
+		char fw_ver[32] = "";
+		if (!find_am1_header(buf, (size_t)fsz, &am1_off, &hlen, &nmod,
+				     &fw_flags, fw_ver, sizeof(fw_ver))) {
+			free(buf);
+			continue;
+		}
+		parsed_files++;
+
+		if (fw_ver[0] && strstr(avail_vers, fw_ver) == NULL) {
+			size_t cur_len = strlen(avail_vers);
+			if (cur_len + strlen(fw_ver) + 2 < sizeof(avail_vers)) {
+				if (cur_len > 0)
+					strcat(avail_vers, ",");
+				strcat(avail_vers, fw_ver);
+			}
+		}
+
+		bool is_llext = (fw_flags & 0x4U) != 0 ||
+				ends_with_str(ctx->files[fi].display_path, ".llext") ||
+				ends_with_str(ctx->files[fi].display_path, ".bin");
+		if (!is_llext && !active_fw_ver[0] &&
+		    active_fw_name[0] &&
+		    strstr(ctx->files[fi].display_path, active_fw_name) != NULL)
+			snprintf(active_fw_ver, sizeof(active_fw_ver), "%s", fw_ver);
+
+		if (!fs_version_matches(fw_ver, req.version_filter)) {
+			free(buf);
+			continue;
+		}
+
+		char api_ver[16] = "";
+		size_t step_off = (size_t)am1_off + hlen;
+		size_t table_end = step_off + (size_t)nmod * 116U;
+		if (is_llext)
+			parse_llext_mod_buildinfo_c(buf, (size_t)fsz, table_end,
+						    api_ver, sizeof(api_ver));
+
+		for (uint32_t mi = 0; mi < nmod; mi++) {
+			if (out_count >= cap) {
+				if (cap >= 2048U)
+					break;
+				uint32_t ncap = cap * 2U;
+				struct sof_net_fs_module_entry *nptr =
+					realloc(entries, ncap * sizeof(*entries));
+				if (!nptr)
+					break;
+				entries = nptr;
+				cap = ncap;
+			}
+			const uint8_t *m = buf + step_off + (size_t)mi * 116U;
+			struct sof_net_fs_module_entry *ent = &entries[out_count++];
+			memset(ent, 0, sizeof(*ent));
+			for (size_t k = 0; k < 8 && m[4 + k] != '\0'; k++)
+				ent->name[k] = (char)m[4 + k];
+			format_sof_uuid_str(m + 12, ent->uuid, sizeof(ent->uuid));
+			snprintf(ent->fw_version, sizeof(ent->fw_version), "%s", fw_ver);
+			snprintf(ent->mod_api_version, sizeof(ent->mod_api_version), "%s", api_ver);
+			snprintf(ent->file_path, sizeof(ent->file_path), "%s",
+				 ctx->files[fi].display_path);
+			ent->source_kind = is_llext ? SOF_FS_MOD_SRC_LLEXT : SOF_FS_MOD_SRC_RI;
+			ent->has_uuid_symlink =
+				(is_llext && ctx->files[fi].has_uuid_symlink) ? 1 : 0;
+
+			uint32_t tbits = rd_le32(m + 28);
+			ent->load_type = (uint8_t)(tbits & 0xFU);
+			ent->domain_bits = (uint8_t)((((tbits >> 5) & 1U) ? 1U : 0U) |
+						     (((tbits >> 6) & 1U) ? 2U : 0U));
+			ent->user_mode = (uint8_t)((tbits >> 17) & 1U);
+			ent->lib_code = (uint8_t)((tbits >> 7) & 1U);
+			ent->entry_index = mi;
+			ent->fw_image_flags = fw_flags;
+			ent->affinity_mask = rd_le32(m + 72);
+			ent->instance_max_count = rd_le16(m + 76);
+			ent->instance_bss_size = rd_le16(m + 78);
+		}
+		free(buf);
+	}
+
+	uint32_t out_sz = (uint32_t)(sizeof(struct sof_net_fs_modules_hdr) +
+				     (size_t)out_count * sizeof(*entries));
+	uint8_t *rsp_buf = calloc(1, out_sz);
+	int rc = -ENOMEM;
+	if (rsp_buf) {
+		struct sof_net_fs_modules_hdr *rh = (struct sof_net_fs_modules_hdr *)rsp_buf;
+		rh->num_files = parsed_files;
+		rh->num_modules = out_count;
+		snprintf(rh->active_fw_path, sizeof(rh->active_fw_path), "%s", active_fw_path);
+		snprintf(rh->active_fw_name, sizeof(rh->active_fw_name), "%s", active_fw_name);
+		snprintf(rh->active_lib_path, sizeof(rh->active_lib_path), "%s", active_lib_path);
+		snprintf(rh->active_fw_version, sizeof(rh->active_fw_version), "%s", active_fw_ver);
+		snprintf(rh->available_versions, sizeof(rh->available_versions), "%s", avail_vers);
+		if (out_count > 0)
+			memcpy(rsp_buf + sizeof(*rh), entries,
+			       (size_t)out_count * sizeof(*entries));
+		rc = send_reply(sock, SOF_NET_OP_FS_MODULES, req_id, 0, rsp_buf, out_sz);
+		free(rsp_buf);
+	}
+	free(entries);
+	free(ctx);
+	return rc;
 }
 
 /* -------------------------------------------------------------------------
@@ -2612,6 +3135,10 @@ static void *client_worker_fn(void *arg)
 			free(iorsp);
 			break;
 		}
+
+		case SOF_NET_OP_FS_MODULES:
+			rc = handle_fs_modules_rpc(sock, hdr.req_id, req_buf, hdr.payload_len);
+			break;
 
 		default:
 			rc = send_reply(sock, hdr.opcode, hdr.req_id, -ENOSYS, NULL, 0);

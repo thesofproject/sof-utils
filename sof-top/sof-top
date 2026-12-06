@@ -22,7 +22,7 @@ import os
 import sys
 import threading
 import time
-from typing import List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 # Ensure imports resolve from the directory containing sof-top even when invoked via symlink
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -48,6 +48,8 @@ from backend import (
     build_backend_for_target as _build_backend_for_target,
     emit_new_backend_notes,
     probe_local_sof_device,
+    reconcile_module_inventory,
+    scan_fs_modules,
     SOF_PM_OP_WAKE_HOLD,
     SOF_PM_OP_RELEASE_HOLD,
     SOF_PM_OP_BOOT_DSP,
@@ -100,7 +102,327 @@ entry {
     border-radius: 4px;
     font-family: monospace;
 }
+.mod-summary {
+    background-color: #161b22;
+    border-bottom: 1px solid #30363d;
+    padding: 6px 10px;
+    font-family: monospace;
+    font-size: 12px;
+}
+.mod-hdr {
+    background-color: #161b22;
+    border-bottom: 1px solid #30363d;
+    padding: 5px 10px;
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: bold;
+    color: #58a6ff;
+}
+.mod-mono {
+    font-family: monospace;
+    font-size: 12px;
+}
+.mod-badge {
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: bold;
+}
+.mod-badge-ok {
+    background-color: #1b4721;
+    color: #56d364;
+}
+.mod-badge-fs {
+    background-color: #132f4c;
+    color: #79c0ff;
+}
+.mod-badge-dsp {
+    background-color: #3a1d5c;
+    color: #d2a8ff;
+}
+.mod-badge-warn {
+    background-color: #4d2d00;
+    color: #e3b341;
+}
 """
+
+
+class ModulesWindow(Gtk.Window):
+    """Modal/companion window displaying reconciled FS and DSP-resident SOF modules."""
+
+    def __init__(self, parent: "SofTopUserWindow"):
+        super().__init__(
+            transient_for=parent,
+            title="sof-top — SOF Modules (Filesystem & DSP-Resident)",
+        )
+        self.parent_win = parent
+        self.set_default_size(1180, 680)
+        self.inventory: Dict[str, Any] = {}
+        self.available_versions: List[str] = []
+        self._suppress_ver_signal = False
+        self._build_ui()
+        self.connect("close-request", self._on_close_request)
+        self.refresh_async(wake_dsp=False)
+
+    def _on_close_request(self, _win) -> bool:
+        self.set_visible(False)
+        return True
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.add_css_class("main-bg")
+        self.set_child(root)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("toolbar-box")
+        root.append(bar)
+
+        bar.append(Gtk.Label(label="Filter:"))
+        self.filter_opts = [
+            "All",
+            "FS + DSP",
+            "DSP Resident",
+            "FS Only",
+            "Builtin (.ri)",
+            "Loadable (.llext)",
+        ]
+        self.filter_dd = Gtk.DropDown(model=Gtk.StringList.new(self.filter_opts))
+        self.filter_dd.connect("notify::selected", lambda *_: self._render_rows())
+        bar.append(self.filter_dd)
+
+        bar.append(Gtk.Label(label="SOF Version:"))
+        self.ver_dd = Gtk.DropDown(model=Gtk.StringList.new(["All Versions"]))
+        self.ver_dd.connect("notify::selected", lambda *_: self._on_version_changed())
+        bar.append(self.ver_dd)
+
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search name, UUID, file...")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect("search-changed", lambda *_: self._render_rows())
+        bar.append(self.search_entry)
+
+        self.btn_refresh = Gtk.Button(label="Refresh")
+        self.btn_refresh.connect("clicked", lambda *_: self.refresh_async(wake_dsp=False))
+        bar.append(self.btn_refresh)
+
+        self.btn_wake_query = Gtk.Button(label="Wake & Query DSP")
+        self.btn_wake_query.connect("clicked", lambda *_: self.refresh_async(wake_dsp=True))
+        bar.append(self.btn_wake_query)
+
+        self.summary_lbl = Gtk.Label(label="Loading module inventory...")
+        self.summary_lbl.set_xalign(0.0)
+        self.summary_lbl.set_wrap(True)
+        self.summary_lbl.add_css_class("mod-summary")
+        root.append(self.summary_lbl)
+
+        hdr = Gtk.Label(
+            label=(
+                f"{'NAME':<12} {'SOURCE':<8} {'WHERE':<9} {'MOD_ID':<8} "
+                f"{'FW_VER':<11} {'API':<7} {'DOM':<5} {'SYM':<4} {'UUID':<36}  LIBRARY / FILE"
+            )
+        )
+        hdr.set_xalign(0.0)
+        hdr.add_css_class("mod-hdr")
+        root.append(hdr)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroll.set_child(self.listbox)
+        root.append(scroll)
+
+    def _selected_version(self) -> str:
+        idx = self.ver_dd.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx == 0:
+            return ""
+        v_idx = idx - 1
+        return self.available_versions[v_idx] if 0 <= v_idx < len(self.available_versions) else ""
+
+    def _on_version_changed(self):
+        if not self._suppress_ver_signal:
+            self.refresh_async(wake_dsp=False)
+
+    def refresh_async(self, wake_dsp: bool = False):
+        req_ver = self._selected_version()
+        self.btn_refresh.set_sensitive(False)
+        self.btn_wake_query.set_sensitive(False)
+        self.summary_lbl.set_text("Querying filesystem & DSP module manifests...")
+
+        def _worker():
+            inv: Dict[str, Any]
+            be = self.parent_win.backend
+            ro = bool(getattr(be, "is_read_only", True)) if be else True
+            try:
+                with self.parent_win.io_lock:
+                    be = self.parent_win.backend
+                    if be is not None:
+                        inv = be.query_module_inventory(
+                            scope="all",
+                            sof_version=req_ver,
+                            wake_dsp=(wake_dsp and not ro),
+                            include_all_versions=True,
+                        )
+                    else:
+                        fs_inv = scan_fs_modules(
+                            sof_version=req_ver,
+                            include_all_versions=True,
+                        )
+                        fs_inv["supported"] = True
+                        inv = reconcile_module_inventory(
+                            fs_inv,
+                            {
+                                "dsp_available": False,
+                                "dsp_status": "No target connected (showing local FS firmware scan)",
+                                "libraries": [],
+                                "modules": [],
+                            },
+                        )
+            except Exception as exc:
+                inv = {
+                    "summary": {},
+                    "dsp_available": False,
+                    "dsp_status": f"Query failed: {exc}",
+                    "available_versions": [],
+                    "modules": [],
+                    "libraries": [],
+                }
+            GLib.idle_add(self._apply_inventory, inv, ro or (be is None))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_inventory(self, inv: Dict[str, Any], read_only: bool) -> bool:
+        self.inventory = inv
+        self.btn_refresh.set_sensitive(True)
+        self.btn_wake_query.set_sensitive(not read_only)
+        self.btn_wake_query.set_tooltip_text(
+            "Read-only / disconnected mode cannot wake DSP"
+            if read_only
+            else "Wake DSP briefly if in D3 and query live IPC4 modules/libraries"
+        )
+
+        new_vers = list(inv.get("available_versions") or [])
+        cur_sel = self._selected_version()
+        if new_vers != self.available_versions:
+            self.available_versions = new_vers
+            self._suppress_ver_signal = True
+            self.ver_dd.set_model(Gtk.StringList.new(["All Versions"] + new_vers))
+            if cur_sel in new_vers:
+                self.ver_dd.set_selected(new_vers.index(cur_sel) + 1)
+            else:
+                self.ver_dd.set_selected(0)
+            self._suppress_ver_signal = False
+
+        summ = inv.get("summary") or {}
+        fw_p = inv.get("active_fw_path") or "-"
+        fw_n = inv.get("active_fw_name") or "-"
+        lib_p = inv.get("active_lib_path") or "-"
+        dsp_st = inv.get("dsp_status") or ("available" if inv.get("dsp_available") else "unavailable")
+        libs = inv.get("libraries") or []
+        lib_txt = (
+            " | DSP Libs: " + ", ".join(f"{lb.get('lib_id')}:{lb.get('name')}" for lb in libs)
+            if libs
+            else ""
+        )
+        self.summary_lbl.set_text(
+            f"Active FW: {fw_p}/{fw_n} | Libs: {lib_p} | DSP: {dsp_st}\n"
+            f"Total={summ.get('total', 0)} | FS={summ.get('fs_total', 0)} "
+            f"(builtin={summ.get('fs_builtin', 0)}, llext={summ.get('fs_llext', 0)}) | "
+            f"DSP={summ.get('dsp_total', 0)} (FS+DSP={summ.get('resident_matched', 0)}, "
+            f"FS-only={summ.get('fs_only', 0)}, DSP-only={summ.get('dsp_only', 0)}){lib_txt}"
+        )
+        self._render_rows()
+        return False
+
+    def _render_rows(self):
+        child = self.listbox.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.listbox.remove(child)
+            child = nxt
+
+        f_idx = self.filter_dd.get_selected()
+        q = (self.search_entry.get_text() or "").strip().lower()
+        mods = self.inventory.get("modules") or []
+
+        for m in mods:
+            loc = m.get("location", "")
+            src = m.get("source", "")
+            if f_idx == 1 and loc != "FS+DSP":
+                continue
+            if f_idx == 2 and not m.get("in_dsp"):
+                continue
+            if f_idx == 3 and loc != "FS-only":
+                continue
+            if f_idx == 4 and src != "builtin":
+                continue
+            if f_idx == 5 and src != "llext":
+                continue
+
+            if q:
+                hay = " ".join(
+                    [
+                        str(m.get("name", "")),
+                        str(m.get("uuid", "")),
+                        str(m.get("library_name", "")),
+                        str(m.get("fs_path", "")),
+                        str(m.get("fw_version", "")),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+
+            mid = m.get("module_id")
+            mod_id_s = f"0x{mid:04x}" if isinstance(mid, int) else "-"
+            sym_s = (
+                "yes"
+                if m.get("uuid_symlink")
+                else ("no" if src == "llext" and m.get("on_fs") else "-")
+            )
+            lib_s = m.get("library_name") or os.path.basename(m.get("fs_path", "")) or "-"
+
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row_box.set_margin_start(8)
+            row_box.set_margin_end(8)
+            row_box.set_margin_top(2)
+            row_box.set_margin_bottom(2)
+
+            lbl_main = Gtk.Label(
+                label=(
+                    f"{str(m.get('name', '')):<12} {src:<8} "
+                )
+            )
+            lbl_main.set_xalign(0.0)
+            lbl_main.add_css_class("mod-mono")
+            row_box.append(lbl_main)
+
+            badge = Gtk.Label(label=f"{loc:<8}")
+            badge.add_css_class("mod-badge")
+            if loc == "FS+DSP":
+                badge.add_css_class("mod-badge-ok")
+            elif loc == "DSP-only":
+                badge.add_css_class("mod-badge-dsp")
+            else:
+                badge.add_css_class("mod-badge-fs")
+            row_box.append(badge)
+
+            lbl_rest = Gtk.Label(
+                label=(
+                    f" {mod_id_s:<8} {str(m.get('fw_version') or '-'):<11} "
+                    f"{str(m.get('mod_api_version') or '-'):<7} "
+                    f"{str(m.get('domain') or '-'):<5} {sym_s:<4} "
+                    f"{str(m.get('uuid') or '-'):<36}  {lib_s}"
+                )
+            )
+            lbl_rest.set_xalign(0.0)
+            lbl_rest.set_selectable(True)
+            lbl_rest.add_css_class("mod-mono")
+            if m.get("fs_path"):
+                row_box.set_tooltip_text(str(m["fs_path"]))
+            row_box.append(lbl_rest)
+            self.listbox.append(row_box)
 
 
 class TargetModeItem(GObject.Object):
@@ -171,6 +493,7 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
         self.args = args
         self.local_probe = probe_local_sof_device()
         self.backend = None
+        self.modules_window: Optional[ModulesWindow] = None
         self.io_lock = threading.Lock()
         self.poll_in_flight = False
         self.perf_meas_initialized = False
@@ -373,6 +696,14 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
         btn_pgdn = Gtk.Button(label="Tasks ▼")
         btn_pgdn.connect("clicked", lambda _: self.dashboard.scroll_tasks(6))
         toolbar.append(btn_pgdn)
+
+        toolbar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        self.btn_modules = Gtk.Button(label="Modules")
+        self.btn_modules.set_tooltip_text(
+            "Inspect available SOF firmware & LLEXT modules on FS and DSP-resident"
+        )
+        self.btn_modules.connect("clicked", self._on_open_modules)
+        toolbar.append(self.btn_modules)
 
         self.dashboard = UserDashboardCairoWidget()
         root_box.append(self.dashboard)
@@ -721,6 +1052,13 @@ class SofTopUserWindow(Gtk.ApplicationWindow):
         out_path = "/tmp/softop_user_dashboard.png"
         render_user_dashboard_to_png(self.dashboard, out_path)
         self._set_status(f"Exported {out_path}")
+
+    def _on_open_modules(self, _btn):
+        if self.modules_window is None:
+            self.modules_window = ModulesWindow(self)
+        else:
+            self.modules_window.refresh_async(wake_dsp=False)
+        self.modules_window.present()
 
 
 def render_user_dashboard_to_png(

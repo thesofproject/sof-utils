@@ -21,7 +21,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import dsp_clocks
 
@@ -57,6 +57,7 @@ SOF_NET_OP_COMPR_CTL = 0x0073
 SOF_NET_OP_KCTL_LIST = 0x0074
 SOF_NET_OP_KCTL_GET = 0x0075
 SOF_NET_OP_KCTL_SET = 0x0076
+SOF_NET_OP_FS_MODULES = 0x0077
 
 SOF_AUDIO_API_ALSA = 1
 SOF_AUDIO_API_TINYALSA = 2
@@ -96,13 +97,22 @@ SOF_PROBE_OP_INFO_AVAILABLE = 4
 SOF_PROBE_OP_POINTS_ADD = 5
 SOF_PROBE_OP_POINTS_REMOVE = 6
 
-# IPC4 BaseFW Param IDs
+# IPC4 BaseFW Large Config Parameter IDs
 IPC4_MODULES_INFO_GET = 9
 IPC4_MEMORY_STATE_INFO_GET = 14
 IPC4_POWER_STATE_INFO_GET = 15
+IPC4_LIBRARIES_INFO_GET = 16
 IPC4_PERF_MEASUREMENTS_STATE = 17
 IPC4_GLOBAL_PERF_DATA = 18
 IPC4_EXTENDED_GLOBAL_PERF_DATA = 30
+
+# Rimage / SOF Firmware Manifest & Module API Constants
+SOF_MAN_FW_HEADER_LEN = 52
+SOF_MAN_MODULE_SIZE = 116
+SOF_MODULE_API_BUILD_INFO_FORMAT = 0x80000000
+_UUID_BIN_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\.bin$"
+)
 
 # Debug Slot Types
 SOF_CDEV_SLOT_UNUSED = 0x00000000
@@ -552,6 +562,726 @@ class TelemetrySnapshot:
 
 
 # -----------------------------------------------------------------------------
+# SOF Firmware Manifest ($AM1/$AME), LLEXT ELF & Module Inventory Parsers
+# -----------------------------------------------------------------------------
+def format_sof_uuid(raw16: bytes) -> str:
+    """Format a 16-byte sof_man_uuid (<IHH8B) into canonical uppercase UUID string."""
+    if len(raw16) < 16:
+        return ""
+    d1, d2, d3, *d4 = struct.unpack("<IHH8B", raw16[:16])
+    return f"{d1:08X}-{d2:04X}-{d3:04X}-{d4[0]:02X}{d4[1]:02X}-{bytes(d4[2:]).hex().upper()}"
+
+
+def decode_mod_type(type_bits: int) -> Dict[str, Any]:
+    """Decode struct sof_man_module_type bitfield from manifest.h."""
+    load_type = type_bits & 0xF
+    auto_start = bool((type_bits >> 4) & 1)
+    domain_ll = bool((type_bits >> 5) & 1)
+    domain_dp = bool((type_bits >> 6) & 1)
+    lib_code = bool((type_bits >> 7) & 1)
+    user_mode = bool((type_bits >> 17) & 1)
+    if domain_ll and domain_dp:
+        domain = "LL+DP"
+    elif domain_dp:
+        domain = "DP"
+    elif domain_ll:
+        domain = "LL"
+    else:
+        domain = ""
+    if load_type == 0:
+        load_str = "builtin"
+    elif load_type == 1:
+        load_str = "loadable"
+    else:
+        load_str = f"type_{load_type}"
+    return {
+        "load_type": load_type,
+        "load_type_str": load_str,
+        "auto_start": auto_start,
+        "domain_ll": domain_ll,
+        "domain_dp": domain_dp,
+        "domain": domain,
+        "domain_bits": (1 if domain_ll else 0) | (2 if domain_dp else 0),
+        "lib_code": lib_code,
+        "user_mode": user_mode,
+    }
+
+
+def decode_mod_api_version(api_ver: int) -> str:
+    """Decode union sof_module_api_version (10-bit major/middle/minor)."""
+    maj = (api_ver >> 20) & 0x3FF
+    mid = (api_ver >> 10) & 0x3FF
+    min_v = api_ver & 0x3FF
+    return f"{maj}.{mid}.{min_v}"
+
+
+def _read_elf_section_headers(
+    blob: bytes, elf_off: int
+) -> Tuple[int, int, int, int, int]:
+    """Parse 32/64-bit little-endian ELF section table header fields."""
+    if elf_off + 64 > len(blob):
+        return 0, 0, 0, 0, 0
+    if blob[elf_off : elf_off + 4] != b"\x7fELF" or blob[elf_off + 5] != 1:
+        return 0, 0, 0, 0, 0
+    ei_class = blob[elf_off + 4]
+    if ei_class == 1 and elf_off + 52 <= len(blob):
+        e_shoff, e_ehsize, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            "<I4xH4xHHH", blob, elf_off + 32
+        )
+        if e_ehsize < 52 or e_shentsize < 40:
+            return 0, 0, 0, 0, 0
+        return 1, e_shoff, e_shentsize, e_shnum, e_shstrndx
+    if ei_class == 2 and elf_off + 64 <= len(blob):
+        e_shoff, e_ehsize, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            "<Q4xH4xHHH", blob, elf_off + 40
+        )
+        if e_ehsize < 64 or e_shentsize < 64:
+            return 0, 0, 0, 0, 0
+        return 2, e_shoff, e_shentsize, e_shnum, e_shstrndx
+    return 0, 0, 0, 0, 0
+
+
+def parse_llext_mod_buildinfo(
+    blob: bytes, elf_start_hint: int = 0
+) -> Optional[Tuple[int, str]]:
+    """Extract (raw_api_ver, 'maj.mid.min') from .mod_buildinfo/.buildinfo in an LLEXT ELF."""
+    pos = max(0, elf_start_hint)
+    while pos + 52 <= len(blob):
+        idx = blob.find(b"\x7fELF", pos)
+        if idx < 0:
+            break
+        if idx % 4 != 0:
+            pos = idx + 1
+            continue
+        ei_class, shoff, shentsz, shnum, shstrndx = _read_elf_section_headers(blob, idx)
+        if (
+            ei_class
+            and shoff > 0
+            and 0 < shnum < 4096
+            and shstrndx < shnum
+            and idx + shoff + shnum * shentsz <= len(blob)
+        ):
+            if ei_class == 1:
+                str_off, str_sz = struct.unpack_from(
+                    "<16xII", blob, idx + shoff + shstrndx * shentsz
+                )
+            else:
+                str_off, str_sz = struct.unpack_from(
+                    "<24xQQ", blob, idx + shoff + shstrndx * shentsz
+                )
+            if idx + str_off + str_sz <= len(blob) and str_sz <= 1024 * 1024:
+                shstr = blob[idx + str_off : idx + str_off + str_sz]
+                for i in range(shnum):
+                    ent_off = idx + shoff + i * shentsz
+                    if ei_class == 1:
+                        sh_name, _, _, _, s_off, s_sz = struct.unpack_from(
+                            "<IIIIII", blob, ent_off
+                        )
+                    else:
+                        sh_name, _, _, _, s_off, s_sz = struct.unpack_from(
+                            "<IIQQQQ", blob, ent_off
+                        )
+                    if sh_name >= len(shstr):
+                        continue
+                    end = shstr.find(b"\x00", sh_name)
+                    sec_name = shstr[sh_name : end if end >= 0 else None].decode(
+                        "ascii", errors="replace"
+                    )
+                    if sec_name in (".mod_buildinfo", ".buildinfo") and s_sz >= 8:
+                        if idx + s_off + 8 <= len(blob):
+                            fmt, ver = struct.unpack_from("<II", blob, idx + s_off)
+                            if fmt == SOF_MODULE_API_BUILD_INFO_FORMAT:
+                                return ver, decode_mod_api_version(ver)
+        pos = idx + 4
+    return None
+
+
+def _parse_module_struct(raw116: bytes, idx: int) -> Dict[str, Any]:
+    """Parse 116-byte struct sof_man_module (either $AME manifest or runtime_info form)."""
+    is_ame = raw116[:4] == b"$AME"
+    mod_id_rt, state_flags = (
+        (idx, 0) if is_ame else struct.unpack_from("<HH", raw116, 0)
+    )
+    name_raw = raw116[4:12]
+    name = name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+    uuid_str = format_sof_uuid(raw16=raw116[12:28])
+    (type_bits,) = struct.unpack_from("<I", raw116, 28)
+    tinfo = decode_mod_type(type_bits)
+    (
+        _entry_pt,
+        cfg_offset,
+        cfg_count,
+        affinity_mask,
+        inst_max,
+        inst_bss_bytes,
+    ) = struct.unpack_from("<IHHIHH", raw116, 64)
+    return {
+        "name": name,
+        "uuid": uuid_str,
+        "module_id": mod_id_rt,
+        "state_flags": state_flags,
+        "entry_index": idx,
+        "type_bits": type_bits,
+        "cfg_offset": cfg_offset,
+        "cfg_count": cfg_count,
+        "affinity_mask": affinity_mask,
+        "instance_max_count": inst_max,
+        "instance_bss_size": inst_bss_bytes,
+        **tinfo,
+    }
+
+
+def parse_sof_manifest_image(
+    blob: bytes,
+    source_path: str = "",
+    library_hint: str = "",
+    uuid_symlink: bool = False,
+) -> Dict[str, Any]:
+    """Parse rimage $AM1 header + full $AME module table from an .ri or .llext binary."""
+    fsz = len(blob)
+    pos = 0
+    while pos + SOF_MAN_FW_HEADER_LEN <= fsz:
+        idx = blob.find(b"$AM1", pos)
+        if idx < 0:
+            break
+        if idx % 4 != 0 or idx + SOF_MAN_FW_HEADER_LEN > fsz:
+            pos = idx + 1
+            continue
+        (
+            _hid,
+            hdr_len,
+            hdr_name_b,
+            _preload,
+            fw_flags,
+            _feat_mask,
+            maj,
+            min_v,
+            hot,
+            bld,
+            num_entries,
+            _fw_compat,
+            _hw_buf_len,
+            _load_off,
+        ) = struct.unpack_from("<4sI8sIII4H4I", blob, idx)
+        step_off = idx + max(SOF_MAN_FW_HEADER_LEN, hdr_len)
+        if (
+            hdr_len < SOF_MAN_FW_HEADER_LEN
+            or hdr_len > 4096
+            or num_entries == 0
+            or num_entries > 512
+            or step_off + num_entries * SOF_MAN_MODULE_SIZE > fsz
+        ):
+            pos = idx + 4
+            continue
+        if blob[step_off : step_off + 4] != b"$AME":
+            pos = idx + 4
+            continue
+
+        fw_ver = f"{maj}.{min_v}.{hot}.{bld}"
+        hdr_name = hdr_name_b.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+        src_lower = source_path.lower()
+        is_llext = bool((fw_flags & 0x4) or src_lower.endswith((".llext", ".bin")))
+        src_kind = "llext" if is_llext else "ri"
+        table_end = step_off + num_entries * SOF_MAN_MODULE_SIZE
+        build_info = parse_llext_mod_buildinfo(blob, elf_start_hint=table_end) if is_llext else None
+        api_ver_str = build_info[1] if build_info else ""
+        fname = os.path.basename(source_path) if source_path else library_hint
+        lib_label = library_hint or fname or hdr_name
+
+        modules: List[Dict[str, Any]] = []
+        for m_idx in range(num_entries):
+            m_off = step_off + m_idx * SOF_MAN_MODULE_SIZE
+            mod = _parse_module_struct(blob[m_off : m_off + SOF_MAN_MODULE_SIZE], m_idx)
+            mod.update(
+                {
+                    "fw_version": fw_ver,
+                    "fw_image_flags": fw_flags,
+                    "mod_api_version": api_ver_str,
+                    "source_kind": src_kind,
+                    "source": "llext" if is_llext else "builtin",
+                    "file_name": fname,
+                    "library_name": lib_label,
+                    "fs_path": source_path,
+                    "uuid_symlink": bool(uuid_symlink) if is_llext else False,
+                }
+            )
+            modules.append(mod)
+
+        return {
+            "found": True,
+            "header_name": hdr_name,
+            "fw_version": fw_ver,
+            "fw_image_flags": fw_flags,
+            "is_library": is_llext,
+            "source_kind": src_kind,
+            "mod_api_version": api_ver_str,
+            "num_modules": len(modules),
+            "modules": modules,
+        }
+    return {
+        "found": False,
+        "header_name": "",
+        "fw_version": "",
+        "fw_image_flags": 0,
+        "is_library": False,
+        "source_kind": "",
+        "mod_api_version": "",
+        "num_modules": 0,
+        "modules": [],
+    }
+
+
+def extract_fw_modules_tlv(fw_blob: bytes, max_tlv_bytes: int = 4096) -> bytes:
+    """Pack a basefw firmware image's $AME table into a bounded modules_info TLV buffer."""
+    if not fw_blob:
+        return b""
+    max_entries = max(1, (max_tlv_bytes - 4) // SOF_MAN_MODULE_SIZE)
+    entries = bytearray()
+    mod_cnt = 0
+
+    # Prefer structured $AM1 header bounds when present
+    parsed = parse_sof_manifest_image(fw_blob)
+    if parsed.get("found"):
+        idx = fw_blob.find(b"$AM1")
+        while idx >= 0 and idx + SOF_MAN_FW_HEADER_LEN <= len(fw_blob):
+            if idx % 4 == 0:
+                hdr_len, num_entries = struct.unpack_from("<4xI28xI", fw_blob, idx)
+                step_off = idx + max(SOF_MAN_FW_HEADER_LEN, hdr_len)
+                if (
+                    hdr_len >= SOF_MAN_FW_HEADER_LEN
+                    and 0 < num_entries <= 512
+                    and step_off + num_entries * SOF_MAN_MODULE_SIZE <= len(fw_blob)
+                    and fw_blob[step_off : step_off + 4] == b"$AME"
+                ):
+                    for m_idx in range(min(num_entries, max_entries)):
+                        m_off = step_off + m_idx * SOF_MAN_MODULE_SIZE
+                        entry = bytearray(fw_blob[m_off : m_off + SOF_MAN_MODULE_SIZE])
+                        struct.pack_into("<HH", entry, 0, m_idx, 2)
+                        entries.extend(entry)
+                        mod_cnt += 1
+                    break
+            idx = fw_blob.find(b"$AM1", idx + 4)
+
+    # Fallback for raw synthetic blobs carrying bare $AME records without $AM1
+    if mod_cnt == 0:
+        pos = 0
+        fsz = len(fw_blob)
+        while mod_cnt < max_entries:
+            idx = fw_blob.find(b"$AME", pos)
+            if idx < 0 or idx + SOF_MAN_MODULE_SIZE > fsz:
+                break
+            if idx % 4 == 0 and 65 <= fw_blob[idx + 4] <= 90:
+                entry = bytearray(fw_blob[idx : idx + SOF_MAN_MODULE_SIZE])
+                struct.pack_into("<HH", entry, 0, mod_cnt, 2)
+                entries.extend(entry)
+                mod_cnt += 1
+                pos = idx + SOF_MAN_MODULE_SIZE
+            else:
+                pos = idx + 4
+
+    if mod_cnt == 0:
+        return b""
+    return struct.pack("<I", mod_cnt) + bytes(entries[: max_tlv_bytes - 4])
+
+
+def parse_ipc4_libraries_info(data: bytes) -> List[Dict[str, Any]]:
+    """Decode IPC4_LIBRARIES_INFO_GET (param 16) response payload."""
+    if len(data) < 4:
+        return []
+    (lib_count,) = struct.unpack_from("<I", data, 0)
+    libs: List[Dict[str, Any]] = []
+    off = 4
+    rec_sz = 24
+    for _ in range(min(lib_count, 64)):
+        if off + rec_sz > len(data):
+            break
+        lib_id, name_b, maj, min_v, hot, bld, num_mods = struct.unpack_from(
+            "<I8sHHHHI", data, off
+        )
+        libs.append(
+            {
+                "lib_id": lib_id,
+                "name": name_b.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip(),
+                "version": f"{maj}.{min_v}.{hot}.{bld}",
+                "num_module_entries": num_mods,
+            }
+        )
+        off += rec_sz
+    return libs
+
+
+def parse_ipc4_modules_info(
+    data: bytes, libraries: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """Decode IPC4_MODULES_INFO_GET (param 9) response payload with library metadata."""
+    if len(data) < 4:
+        return []
+    lib_by_id = {int(lib["lib_id"]): lib for lib in (libraries or []) if "lib_id" in lib}
+    (mod_count,) = struct.unpack_from("<I", data, 0)
+    max_fit = (len(data) - 4) // SOF_MAN_MODULE_SIZE
+    out: List[Dict[str, Any]] = []
+    off = 4
+    for idx in range(min(mod_count, max_fit, 512)):
+        mod = _parse_module_struct(data[off : off + SOF_MAN_MODULE_SIZE], idx)
+        mod_id = int(mod["module_id"])
+        lib_id = (mod_id >> 12) & 0xF
+        mod_index = mod_id & 0xFFF
+        lib_meta = lib_by_id.get(lib_id)
+        mod["lib_id"] = lib_id
+        mod["mod_index"] = mod_index
+        mod["library_name"] = (
+            lib_meta.get("name", f"lib_{lib_id}")
+            if lib_meta
+            else ("basefw" if lib_id == 0 else f"lib_{lib_id}")
+        )
+        mod["fw_version"] = lib_meta.get("version", "") if lib_meta else ""
+        mod["source"] = "llext" if (lib_id > 0 or mod.get("load_type", 0) == 1) else "builtin"
+        out.append(mod)
+        off += SOF_MAN_MODULE_SIZE
+    return out
+
+
+def match_fw_version_filter(actual: str, requested: str) -> bool:
+    """Return True if actual FW version matches requested exact or prefix version."""
+    req = (requested or "").strip().lstrip("vV")
+    if not req:
+        return True
+    act = (actual or "").strip().lstrip("vV")
+    if not act:
+        return False
+    return act == req or act.startswith(req + ".")
+
+
+def is_uuid_bin_filename(filename: str) -> bool:
+    """Return True when filename matches SOF driver's <UUID>.bin LLEXT symlink scheme."""
+    return bool(_UUID_BIN_RE.match(os.path.basename(filename)))
+
+
+def _version_sort_key(ver: str) -> Tuple[int, ...]:
+    parts: List[int] = []
+    for p in ver.split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def scan_fs_modules(
+    fw_path: str = "",
+    fw_name: str = "",
+    lib_path: str = "",
+    extra_dirs: Sequence[str] = (),
+    sof_version: str = "",
+    include_all_versions: bool = False,
+) -> Dict[str, Any]:
+    """Scan local firmware/LLEXT files and parse their embedded $AM1/$AME + ELF buildinfo."""
+    seen_real_dirs: Set[str] = set()
+    file_aliases: Dict[str, Dict[str, Any]] = {}
+    scanned_roots: List[str] = []
+
+    def _record_file(path: str, explicit_kind: str = "") -> None:
+        if not os.path.isfile(path):
+            return
+        bname = os.path.basename(path)
+        is_uuid_link = is_uuid_bin_filename(bname)
+        if not (
+            bname.endswith(".ri")
+            or bname.endswith(".llext")
+            or is_uuid_link
+            or explicit_kind
+        ):
+            return
+        real = os.path.realpath(path)
+        info = file_aliases.get(real)
+        if info is None:
+            info = {
+                "real_path": real,
+                "display_path": path if not is_uuid_link else real,
+                "uuid_symlink": is_uuid_link,
+            }
+            file_aliases[real] = info
+        else:
+            if is_uuid_link:
+                info["uuid_symlink"] = True
+            if not is_uuid_link and info["display_path"] == info["real_path"]:
+                info["display_path"] = path
+
+    def _walk_dir(root: str, max_depth: int = 4) -> None:
+        if not root or not os.path.isdir(root):
+            return
+        scanned_roots.append(root)
+        base_real = os.path.realpath(root)
+        if base_real in seen_real_dirs:
+            return
+        seen_real_dirs.add(base_real)
+        queue: collections.deque = collections.deque([(root, 0)])
+        while queue:
+            cur_dir, depth = queue.popleft()
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                ep = entry.path
+                try:
+                    if entry.is_dir(follow_symlinks=True):
+                        if depth < max_depth:
+                            r_sub = os.path.realpath(ep)
+                            if r_sub not in seen_real_dirs:
+                                seen_real_dirs.add(r_sub)
+                                queue.append((ep, depth + 1))
+                    elif entry.is_file(follow_symlinks=True):
+                        _record_file(ep)
+                except OSError:
+                    continue
+
+    explicit_dirs = [d for d in extra_dirs if d]
+    if explicit_dirs:
+        for item in explicit_dirs:
+            if os.path.isfile(item):
+                _record_file(item, explicit_kind="auto")
+            elif os.path.isdir(item):
+                _walk_dir(item, max_depth=5)
+    else:
+        for base_root in ("/lib/firmware", "/vendor/firmware"):
+            if fw_path and fw_name:
+                _record_file(os.path.join(base_root, fw_path, fw_name))
+                _record_file(os.path.join(base_root, fw_path, "community", fw_name))
+            if fw_path:
+                _walk_dir(os.path.join(base_root, fw_path), max_depth=3)
+            if lib_path:
+                _walk_dir(os.path.join(base_root, lib_path), max_depth=3)
+
+        if include_all_versions or sof_version or (not fw_path and not lib_path):
+            for base_root in ("/lib/firmware/intel", "/vendor/firmware/intel"):
+                if not os.path.isdir(base_root):
+                    continue
+                try:
+                    subs = sorted(os.listdir(base_root))
+                except OSError:
+                    subs = []
+                for sub in subs:
+                    if sub.startswith(("sof-ipc4", "sof")):
+                        cand = os.path.join(base_root, sub)
+                        if os.path.isdir(cand):
+                            _walk_dir(cand, max_depth=4)
+
+    all_modules: List[Dict[str, Any]] = []
+    versions_found: Set[str] = set()
+    files_parsed = 0
+    for real_p in sorted(file_aliases):
+        meta = file_aliases[real_p]
+        disp_p = meta["display_path"]
+        try:
+            st_sz = os.path.getsize(real_p)
+            if st_sz <= 0 or st_sz > 32 * 1024 * 1024:
+                continue
+            with open(real_p, "rb") as f:
+                blob = f.read()
+        except OSError:
+            continue
+        parsed = parse_sof_manifest_image(
+            blob,
+            source_path=disp_p,
+            uuid_symlink=bool(meta["uuid_symlink"]),
+        )
+        if not parsed.get("found"):
+            continue
+        files_parsed += 1
+        fv = parsed.get("fw_version", "")
+        if fv:
+            versions_found.add(fv)
+        all_modules.extend(parsed["modules"])
+
+    filtered_modules = [
+        m
+        for m in all_modules
+        if match_fw_version_filter(str(m.get("fw_version", "")), sof_version)
+    ]
+    return {
+        "active_fw_path": fw_path,
+        "active_fw_name": fw_name,
+        "active_lib_path": lib_path,
+        "requested_version": sof_version,
+        "available_versions": sorted(versions_found, key=_version_sort_key),
+        "scanned_roots": list(dict.fromkeys(scanned_roots)),
+        "files_count": files_parsed,
+        "modules": filtered_modules,
+    }
+
+
+def reconcile_module_inventory(
+    fs_inv: Dict[str, Any],
+    dsp_inv: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge FS module manifests and live DSP-resident module queries by UUID/name."""
+    fs_mods = list(fs_inv.get("modules") or [])
+    dsp_mods = list(dsp_inv.get("modules") or [])
+    dsp_libs = list(dsp_inv.get("libraries") or [])
+
+    merged: List[Dict[str, Any]] = []
+    by_uuid_ver: Dict[Tuple[str, str], int] = {}
+    by_uuid: Dict[str, int] = {}
+    by_name: Dict[str, int] = {}
+
+    for fm in fs_mods:
+        row = {
+            "name": fm.get("name", ""),
+            "uuid": str(fm.get("uuid", "")).upper(),
+            "source": fm.get("source", "llext" if fm.get("source_kind") == "llext" else "builtin"),
+            "location": "FS-only",
+            "on_fs": True,
+            "in_dsp": False,
+            "module_id": None,
+            "lib_id": None,
+            "state_flags": None,
+            "library_name": fm.get("library_name") or fm.get("file_name", ""),
+            "fw_version": fm.get("fw_version", ""),
+            "mod_api_version": fm.get("mod_api_version", ""),
+            "uuid_symlink": bool(fm.get("uuid_symlink", False)),
+            "domain": fm.get("domain", ""),
+            "user_mode": bool(fm.get("user_mode", False)),
+            "load_type": fm.get("load_type", 0),
+            "instance_max_count": fm.get("instance_max_count", 0),
+            "instance_bss_size": fm.get("instance_bss_size", 0),
+            "fs_path": fm.get("fs_path", ""),
+        }
+        idx = len(merged)
+        merged.append(row)
+        u = row["uuid"]
+        fv = row["fw_version"]
+        if u and u != "00000000-0000-0000-0000-000000000000":
+            if fv and (u, fv) not in by_uuid_ver:
+                by_uuid_ver[(u, fv)] = idx
+            if u not in by_uuid:
+                by_uuid[u] = idx
+        nm = row["name"].upper()
+        if nm and nm not in by_name:
+            by_name[nm] = idx
+
+    for dm in dsp_mods:
+        u = str(dm.get("uuid", "")).upper()
+        fv = str(dm.get("fw_version", ""))
+        nm = str(dm.get("name", "")).upper()
+        match_idx = None
+        if u and u != "00000000-0000-0000-0000-000000000000":
+            if fv:
+                match_idx = by_uuid_ver.get((u, fv))
+            if match_idx is None:
+                match_idx = by_uuid.get(u)
+        if match_idx is None and (not u or u == "00000000-0000-0000-0000-000000000000") and nm:
+            match_idx = by_name.get(nm)
+
+        if match_idx is not None:
+            row = merged[match_idx]
+            row["in_dsp"] = True
+            row["location"] = "FS+DSP"
+            row["module_id"] = dm.get("module_id")
+            row["lib_id"] = dm.get("lib_id")
+            row["state_flags"] = dm.get("state_flags")
+            if dm.get("fw_version") and not row.get("fw_version"):
+                row["fw_version"] = dm["fw_version"]
+            if dm.get("library_name") and not row.get("library_name"):
+                row["library_name"] = dm["library_name"]
+        else:
+            merged.append(
+                {
+                    "name": dm.get("name", ""),
+                    "uuid": u,
+                    "source": dm.get("source", "builtin"),
+                    "location": "DSP-only",
+                    "on_fs": False,
+                    "in_dsp": True,
+                    "module_id": dm.get("module_id"),
+                    "lib_id": dm.get("lib_id"),
+                    "state_flags": dm.get("state_flags"),
+                    "library_name": dm.get("library_name", ""),
+                    "fw_version": dm.get("fw_version", ""),
+                    "mod_api_version": "",
+                    "uuid_symlink": False,
+                    "domain": dm.get("domain", ""),
+                    "user_mode": bool(dm.get("user_mode", False)),
+                    "load_type": dm.get("load_type", 0),
+                    "instance_max_count": dm.get("instance_max_count", 0),
+                    "instance_bss_size": dm.get("instance_bss_size", 0),
+                    "fs_path": "",
+                }
+            )
+
+    merged.sort(
+        key=lambda r: (
+            0 if r["in_dsp"] else 1,
+            0 if r["source"] == "builtin" else 1,
+            int(r["module_id"]) if r["module_id"] is not None else 0xFFFFF,
+            r["fw_version"],
+            r["name"],
+        )
+    )
+
+    summary = {
+        "total": len(merged),
+        "fs_total": sum(1 for r in merged if r["on_fs"]),
+        "fs_builtin": sum(1 for r in merged if r["on_fs"] and r["source"] == "builtin"),
+        "fs_llext": sum(1 for r in merged if r["on_fs"] and r["source"] == "llext"),
+        "dsp_total": sum(1 for r in merged if r["in_dsp"]),
+        "dsp_libraries": len(dsp_libs),
+        "resident_matched": sum(1 for r in merged if r["on_fs"] and r["in_dsp"]),
+        "fs_only": sum(1 for r in merged if r["location"] == "FS-only"),
+        "dsp_only": sum(1 for r in merged if r["location"] == "DSP-only"),
+    }
+    return {
+        "summary": summary,
+        "dsp_available": bool(dsp_inv.get("dsp_available", False)),
+        "dsp_status": dsp_inv.get("dsp_status", ""),
+        "fs_supported": bool(fs_inv.get("supported", True)),
+        "active_fw_path": fs_inv.get("active_fw_path", ""),
+        "active_fw_name": fs_inv.get("active_fw_name", ""),
+        "active_lib_path": fs_inv.get("active_lib_path", ""),
+        "requested_version": fs_inv.get("requested_version", ""),
+        "available_versions": fs_inv.get("available_versions", []),
+        "scanned_roots": fs_inv.get("scanned_roots", []),
+        "files_count": fs_inv.get("files_count", 0),
+        "libraries": dsp_libs,
+        "modules": merged,
+    }
+
+
+def gather_module_inventory(
+    backend_obj: Any,
+    scope: str = "all",
+    sof_version: str = "",
+    extra_dirs: Sequence[str] = (),
+    wake_dsp: bool = False,
+    include_all_versions: bool = False,
+) -> Dict[str, Any]:
+    """Shared module inventory orchestrator for RemoteTcpBackend and LocalCdevBackend."""
+    want_fs = scope in ("all", "fs")
+    want_dsp = scope in ("all", "dsp")
+    fs_inv = (
+        backend_obj.query_fs_modules(
+            sof_version=sof_version,
+            extra_dirs=extra_dirs,
+            include_all_versions=include_all_versions or bool(sof_version),
+        )
+        if want_fs
+        else {"supported": True, "modules": []}
+    )
+    dsp_inv = (
+        backend_obj.query_dsp_modules(wake_dsp=wake_dsp)
+        if want_dsp
+        else {
+            "dsp_available": False,
+            "dsp_status": "skipped (--modules fs)",
+            "libraries": [],
+            "modules": [],
+        }
+    )
+    return reconcile_module_inventory(fs_inv, dsp_inv)
+
+
+# -----------------------------------------------------------------------------
 # Binary Parsers for Firmware Windows & IPC4 BaseFW TLVs
 # -----------------------------------------------------------------------------
 WELL_KNOWN_IPC4_MODULES = {
@@ -677,7 +1407,7 @@ class TelemetryParser:
         if len(data) < 4:
             return
         (mod_count,) = struct.unpack_from("<I", data, 0)
-        mod_count = min(mod_count, 128)
+        mod_count = min(mod_count, 256)
         off = 4
         for idx in range(mod_count):
             if off + 116 > len(data):
@@ -2291,6 +3021,195 @@ class RemoteTcpBackend:
 
         return result
 
+    def large_cfg_get(
+        self, param_id: int, module_id: int = 0, instance_id: int = 0, max_size: int = 8192
+    ) -> Tuple[int, bytes]:
+        """Execute read-only SOF_NET_OP_IPC_LARGE_CFG GET request."""
+        req = struct.pack("<IIIIII", module_id, instance_id, param_id, 0, max_size, 0)
+        return self.rpc(SOF_NET_OP_IPC_LARGE_CFG, req)
+
+    def query_dsp_modules(self, wake_dsp: bool = False) -> Dict[str, Any]:
+        """Query live DSP-resident libraries and module manifests via IPC4_LIBRARIES/MODULES_INFO_GET."""
+        if not self.sock and not self.connect():
+            return {
+                "dsp_available": False,
+                "dsp_status": "remote target disconnected",
+                "libraries": [],
+                "modules": [],
+            }
+        temp_hold = False
+        if wake_dsp:
+            st_q, q_res = self.pm_control(SOF_PM_OP_QUERY)
+            if st_q == 0 and not q_res.get("fd_holding_d0", False):
+                st_w, _ = self.pm_control(SOF_PM_OP_WAKE_HOLD)
+                if st_w == 0:
+                    temp_hold = True
+        try:
+            st_l, libs_raw = self.large_cfg_get(IPC4_LIBRARIES_INFO_GET, max_size=4096)
+            libs = parse_ipc4_libraries_info(libs_raw) if st_l == 0 and libs_raw else []
+            st_m, mods_raw = self.large_cfg_get(IPC4_MODULES_INFO_GET, max_size=8192)
+            if st_m == 0 and mods_raw:
+                mods = parse_ipc4_modules_info(mods_raw, libs)
+                return {
+                    "dsp_available": True,
+                    "dsp_status": f"live IPC4 query ({len(mods)} modules across {len(libs) or 1} libs)",
+                    "libraries": libs,
+                    "modules": mods,
+                }
+            # Fallback to snapshot probe (detects D3 vs missing CDEV cleanly)
+            snap = self.poll_telemetry(force_full=True, wake_dsp=wake_dsp)
+            if not snap.connected:
+                return {
+                    "dsp_available": False,
+                    "dsp_status": "remote target disconnected",
+                    "libraries": libs,
+                    "modules": [],
+                }
+            if not snap.pm_runtime_active or snap.fw_state != 7:
+                return {
+                    "dsp_available": False,
+                    "dsp_status": f"DSP suspended/not ready (fw_state={snap.fw_state_name}, pass --wake)",
+                    "libraries": libs,
+                    "modules": [],
+                }
+            return {
+                "dsp_available": False,
+                "dsp_status": f"IPC4_MODULES_INFO_GET failed (st={st_m})",
+                "libraries": libs,
+                "modules": [],
+            }
+        finally:
+            if temp_hold:
+                self.pm_control(SOF_PM_OP_RELEASE_HOLD)
+
+    def query_fs_modules(
+        self,
+        sof_version: str = "",
+        extra_dirs: Sequence[str] = (),
+        include_all_versions: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetch FS module inventory from remote DUT via SOF_NET_OP_FS_MODULES."""
+        flags = 1 if include_all_versions else 0
+        ver_b = (sof_version or "").encode("utf-8", errors="ignore")[:31].ljust(32, b"\x00")
+        dir_arg = extra_dirs[0] if extra_dirs else ""
+        dir_b = dir_arg.encode("utf-8", errors="ignore")[:255].ljust(256, b"\x00")
+        req = struct.pack("<I32s256s", flags, ver_b, dir_b)
+        st, rdata = self.rpc(SOF_NET_OP_FS_MODULES, req)
+        hdr_fmt = "<II128s64s128s32s256s"
+        hdr_sz = struct.calcsize(hdr_fmt)
+        ent_fmt = "<16s40s32s16s256sBBBBBB2xIIHHI"
+        ent_sz = struct.calcsize(ent_fmt)
+        if st != 0 or len(rdata) < hdr_sz:
+            local_fallback: Optional[Dict[str, Any]] = None
+            if extra_dirs and any(os.path.exists(d) for d in extra_dirs):
+                local_fallback = scan_fs_modules(
+                    extra_dirs=extra_dirs,
+                    sof_version=sof_version,
+                    include_all_versions=include_all_versions,
+                )
+            if local_fallback is not None:
+                local_fallback["supported"] = True
+                return local_fallback
+            return {
+                "supported": False,
+                "active_fw_path": "",
+                "active_fw_name": "",
+                "active_lib_path": "",
+                "requested_version": sof_version,
+                "available_versions": [],
+                "scanned_roots": [],
+                "files_count": 0,
+                "modules": [],
+                "error_status": st,
+            }
+
+        num_files, num_mods, fw_p, fw_n, lib_p, fw_v, avail_v = struct.unpack_from(
+            hdr_fmt, rdata, 0
+        )
+        def _cstr(raw_b: bytes) -> str:
+            return raw_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+        avail_list = [v for v in _cstr(avail_v).split(",") if v]
+        mods: List[Dict[str, Any]] = []
+        off = hdr_sz
+        for _ in range(num_mods):
+            if off + ent_sz > len(rdata):
+                break
+            (
+                nm_b,
+                uu_b,
+                mv_b,
+                apiv_b,
+                fp_b,
+                src_kind,
+                has_sym,
+                load_t,
+                dom_bits,
+                umode,
+                lcode,
+                eidx,
+                fw_fl,
+                imax,
+                ibss,
+                aff,
+            ) = struct.unpack_from(ent_fmt, rdata, off)
+            off += ent_sz
+            fp_s = _cstr(fp_b)
+            dom_s = "LL+DP" if dom_bits == 3 else ("DP" if dom_bits == 2 else ("LL" if dom_bits == 1 else ""))
+            is_llext = src_kind == 1
+            mods.append(
+                {
+                    "name": _cstr(nm_b),
+                    "uuid": _cstr(uu_b),
+                    "entry_index": eidx,
+                    "fw_version": _cstr(mv_b),
+                    "fw_image_flags": fw_fl,
+                    "mod_api_version": _cstr(apiv_b),
+                    "source_kind": "llext" if is_llext else "ri",
+                    "source": "llext" if is_llext else "builtin",
+                    "file_name": os.path.basename(fp_s),
+                    "library_name": os.path.basename(fp_s),
+                    "fs_path": fp_s,
+                    "uuid_symlink": bool(has_sym),
+                    "load_type": load_t,
+                    "domain": dom_s,
+                    "user_mode": bool(umode),
+                    "lib_code": bool(lcode),
+                    "instance_max_count": imax,
+                    "instance_bss_size": ibss,
+                    "affinity_mask": aff,
+                }
+            )
+        return {
+            "supported": True,
+            "active_fw_path": _cstr(fw_p),
+            "active_fw_name": _cstr(fw_n),
+            "active_lib_path": _cstr(lib_p),
+            "requested_version": sof_version,
+            "available_versions": avail_list,
+            "scanned_roots": [_cstr(fw_p), _cstr(lib_p)] if (_cstr(fw_p) or _cstr(lib_p)) else [],
+            "files_count": num_files,
+            "modules": mods,
+        }
+
+    def query_module_inventory(
+        self,
+        scope: str = "all",
+        sof_version: str = "",
+        extra_dirs: Sequence[str] = (),
+        wake_dsp: bool = False,
+        include_all_versions: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetch and reconcile FS + DSP-resident module inventory from remote target."""
+        return gather_module_inventory(
+            self,
+            scope=scope,
+            sof_version=sof_version,
+            extra_dirs=extra_dirs,
+            wake_dsp=wake_dsp,
+            include_all_versions=include_all_versions,
+        )
+
 
 # -----------------------------------------------------------------------------
 # Local Character Device Backend (/dev/sof-dsp0 direct ioctl or debugfs/sysfs)
@@ -2721,26 +3640,9 @@ class _LocalSysfsDebugfsReader:
         if not fw_blob:
             return b""
 
-        entries = bytearray()
-        mod_cnt = 0
-        fsz = len(fw_blob)
-        pos = 0
-        # Scan 4-byte aligned "$AME" module manifest entries (116 bytes each)
-        while mod_cnt < 34:
-            idx = fw_blob.find(b"$AME", pos)
-            if idx < 0 or idx + 116 > fsz:
-                break
-            if idx % 4 == 0 and 65 <= fw_blob[idx + 4] <= 90:
-                entry = bytearray(fw_blob[idx : idx + 116])
-                struct.pack_into("<HH", entry, 0, mod_cnt, 2)
-                entries.extend(entry)
-                mod_cnt += 1
-                pos = idx + 116
-            else:
-                pos = idx + 4
-
-        if mod_cnt > 0:
-            self.cached_fw_mods_tlv = struct.pack("<I", mod_cnt) + bytes(entries[: 4092])
+        tlv = extract_fw_modules_tlv(fw_blob, max_tlv_bytes=4096)
+        if tlv:
+            self.cached_fw_mods_tlv = tlv
         return self.cached_fw_mods_tlv
 
     def poll_raw_snapshot(self, parser: TelemetryParser) -> Optional[bytes]:
@@ -3245,6 +4147,111 @@ class LocalCdevBackend(RemoteTcpBackend):
         finally:
             if temp_hold:
                 self.pm_control(SOF_PM_OP_RELEASE_HOLD)
+
+    def _read_fs_profile_paths(self) -> Tuple[str, str, str]:
+        dbg_root = (
+            self._sys_reader.debugfs_root
+            if self._sys_reader is not None and self._sys_reader.debugfs_root
+            else None
+        )
+        if not dbg_root:
+            dbg_root, _ = _discover_debugfs_sof()
+        if not dbg_root:
+            return "", "", ""
+        fw_path = _read_text_file(os.path.join(dbg_root, "fw_profile/fw_path"))
+        fw_name = _read_text_file(os.path.join(dbg_root, "fw_profile/fw_name"))
+        lib_path = _read_text_file(os.path.join(dbg_root, "fw_profile/fw_lib_path"))
+        return fw_path, fw_name, lib_path
+
+    def query_dsp_modules(self, wake_dsp: bool = False) -> Dict[str, Any]:
+        """Query local DSP-resident libraries and modules via /dev/sof-dsp0 ioctl."""
+        if self._sys_reader is not None and self.cdev_fd < 0:
+            return {
+                "dsp_available": False,
+                "dsp_status": "read-only mode (DebugFS/SysFS cannot send IPC4_MODULES_INFO_GET; pass /dev/sof-dsp0 or --host)",
+                "libraries": [],
+                "modules": [],
+            }
+        if self.cdev_fd < 0 and not self.connect():
+            return {
+                "dsp_available": False,
+                "dsp_status": self.last_error or "local /dev/sof-dsp0 unavailable",
+                "libraries": [],
+                "modules": [],
+            }
+        temp_hold = False
+        if wake_dsp:
+            st_q, q_res = self.pm_control(SOF_PM_OP_QUERY)
+            if st_q == 0 and not q_res.get("fd_holding_d0", False):
+                st_w, _ = self.pm_control(SOF_PM_OP_WAKE_HOLD)
+                if st_w == 0:
+                    temp_hold = True
+        try:
+            libs_raw = self._ioctl_large_cfg_get(IPC4_LIBRARIES_INFO_GET, 4096)
+            libs = parse_ipc4_libraries_info(libs_raw) if libs_raw else []
+            mods_raw = self._ioctl_large_cfg_get(IPC4_MODULES_INFO_GET, 8192)
+            if mods_raw:
+                mods = parse_ipc4_modules_info(mods_raw, libs)
+                return {
+                    "dsp_available": True,
+                    "dsp_status": f"live CDEV IPC4 query ({len(mods)} modules across {len(libs) or 1} libs)",
+                    "libraries": libs,
+                    "modules": mods,
+                }
+            st_q, q_res = self.pm_control(SOF_PM_OP_QUERY)
+            if st_q == 0 and not q_res.get("pm_runtime_active", False):
+                return {
+                    "dsp_available": False,
+                    "dsp_status": "DSP suspended (D3); pass --wake to query live DSP modules",
+                    "libraries": libs,
+                    "modules": [],
+                }
+            return {
+                "dsp_available": False,
+                "dsp_status": "IPC4_MODULES_INFO_GET failed on /dev/sof-dsp0",
+                "libraries": libs,
+                "modules": [],
+            }
+        finally:
+            if temp_hold:
+                self.pm_control(SOF_PM_OP_RELEASE_HOLD)
+
+    def query_fs_modules(
+        self,
+        sof_version: str = "",
+        extra_dirs: Sequence[str] = (),
+        include_all_versions: bool = False,
+    ) -> Dict[str, Any]:
+        """Scan local host FS firmware and LLEXT files using DebugFS profile or --fw-dir."""
+        fw_path, fw_name, lib_path = self._read_fs_profile_paths()
+        inv = scan_fs_modules(
+            fw_path=fw_path,
+            fw_name=fw_name,
+            lib_path=lib_path,
+            extra_dirs=extra_dirs,
+            sof_version=sof_version,
+            include_all_versions=include_all_versions or bool(sof_version),
+        )
+        inv["supported"] = True
+        return inv
+
+    def query_module_inventory(
+        self,
+        scope: str = "all",
+        sof_version: str = "",
+        extra_dirs: Sequence[str] = (),
+        wake_dsp: bool = False,
+        include_all_versions: bool = False,
+    ) -> Dict[str, Any]:
+        """Gather and reconcile local FS and DSP-resident module inventory."""
+        return gather_module_inventory(
+            self,
+            scope=scope,
+            sof_version=sof_version,
+            extra_dirs=extra_dirs,
+            wake_dsp=wake_dsp,
+            include_all_versions=include_all_versions,
+        )
 
 
 LocalHostBackend = LocalCdevBackend
