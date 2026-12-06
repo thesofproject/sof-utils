@@ -18,16 +18,20 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from .audio_io import PcmAudioConfig, PcmAudioSession
 from .discovery import (
+    LiveAudioState,
     LocalTransport,
     SshTransport,
     Transport,
     discover_cards,
     discover_machine_audio,
+    probe_live_audio_state,
     run_alsaucm_command,
     set_kcontrol_value,
 )
 from .graph_builder import (
+    apply_live_audio_state,
     apply_ucm_overlay_to_graph,
     build_end_to_end_graph,
     trace_reachable_from_node,
@@ -97,11 +101,23 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
         self._last_layout_size: Tuple[int, int] = (0, 0)
         self._applying_paned_layout: bool = False
         self._user_paned_adjusted: bool = False
+        self.live_monitoring: bool = True
+        self._live_poll_timer_id: int = 0
+        self._live_anim_timer_id: int = 0
+        self._live_poll_in_flight: bool = False
+        self._live_poll_failures: int = 0
+        self._last_live_summary: str = ""
+        self.audio_session: Optional[PcmAudioSession] = None
+        self._pending_audio_config: Optional[PcmAudioConfig] = None
+        self._vu_timer_id: int = 0
+        self._last_audio_status: str = "Idle"
+        self._is_closing: bool = False
 
         self._build_ui()
         key_ctrl = Gtk.EventControllerKey.new()
         key_ctrl.connect("key-pressed", self._on_window_key_pressed)
         self.add_controller(key_ctrl)
+        self.connect("destroy", self._on_window_destroy)
         self.maximize()
         GLib.idle_add(self._initial_load)
 
@@ -253,6 +269,14 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
         fit_btn.connect("clicked", lambda _b: self.canvas.fit_to_view())
         tbar.append(fit_btn)
 
+        self.live_monitor_btn = Gtk.ToggleButton(label="◉ Live Monitor")
+        self.live_monitor_btn.set_active(self.live_monitoring)
+        self.live_monitor_btn.set_tooltip_text(
+            "Continuously monitor active PCMs, DAPM/HDA power, and HW endpoints on the graph"
+        )
+        self.live_monitor_btn.connect("toggled", self._on_live_monitor_toggled)
+        tbar.append(self.live_monitor_btn)
+
         refresh_btn = Gtk.Button(label="Refresh Live")
         refresh_btn.connect("clicked", lambda _b: self._refresh_current_card())
         tbar.append(refresh_btn)
@@ -330,6 +354,7 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
             on_bind_kcontrol_to_ucm=self._on_bind_kcontrol_to_ucm,
             on_bind_pcm_to_ucm=self._on_bind_pcm_to_ucm,
             on_trace_node=self._on_trace_node,
+            on_pcm_action=self._on_canvas_pcm_action,
         )
         self.center_notebook.append_page(self.canvas, Gtk.Label(label="Pipeline Graph"))
         graph_frame = Gtk.Frame()
@@ -365,6 +390,10 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
         self.right_inspector = RightUcmInspector(
             on_ucm_edited=self._on_ucm_edited_in_inspector,
             on_kcontrol_set=self._on_inspector_kcontrol_set,
+            on_start_pcm_audio=self._on_start_pcm_audio,
+            on_stop_pcm_audio=self._on_stop_pcm_audio,
+            on_update_playback_params=self._on_update_playback_params,
+            on_focus_node=self._on_inventory_node_selected,
         )
         right_frame = Gtk.Frame()
         right_frame.add_css_class("high-level-panel")
@@ -450,6 +479,7 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
         self.ssh_entry.set_visible(is_ssh)
 
     def _connect_and_refresh(self) -> None:
+        self._stop_audio_session()
         if self.target_mode_combo.get_active_id() == "ssh":
             raw = self.ssh_entry.get_text().strip()
             if not raw:
@@ -515,6 +545,7 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
     def _refresh_current_card(self) -> None:
         if self.selected_card_id is None:
             return
+        self._stop_audio_session()
         cid = self.selected_card_id
         transport = self.transport
         tplg_ovr = self.tplg_override
@@ -569,6 +600,126 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
         self.left_panel.set_data(snap, vm, profile)
         self._apply_ucm_overlay_and_redraw(auto_fit=True)
         self._rebuild_text_editor_tabs()
+        self._live_poll_failures = 0
+        self._last_live_summary = ""
+        self._sync_live_monitor_timers()
+
+    def _on_window_destroy(self, _w: object) -> None:
+        self._is_closing = True
+        self._stop_live_monitor_timers()
+        self._stop_audio_session()
+        if self._vu_timer_id:
+            GLib.source_remove(self._vu_timer_id)
+            self._vu_timer_id = 0
+
+    def _on_live_monitor_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self.live_monitoring = btn.get_active()
+        self.canvas.live_monitoring = self.live_monitoring
+        if self.live_monitoring:
+            self._live_poll_failures = 0
+            self._sync_live_monitor_timers()
+            self._on_live_poll_tick()
+            self.append_log("[LIVE] Live monitoring enabled.")
+        else:
+            self._stop_live_monitor_timers()
+            self.canvas.queue_draw()
+            self.append_log("[LIVE] Live monitoring paused.")
+
+    def _stop_live_monitor_timers(self) -> None:
+        if self._live_poll_timer_id:
+            GLib.source_remove(self._live_poll_timer_id)
+            self._live_poll_timer_id = 0
+        if self._live_anim_timer_id:
+            GLib.source_remove(self._live_anim_timer_id)
+            self._live_anim_timer_id = 0
+
+    def _sync_live_monitor_timers(self) -> None:
+        self.canvas.live_monitoring = self.live_monitoring
+        if not self.live_monitoring or self._is_closing or self.snap is None or self.vm is None:
+            self._stop_live_monitor_timers()
+            return
+        if not self._live_poll_timer_id:
+            interval_ms = 1000 if self.transport.is_remote else 750
+            self._live_poll_timer_id = GLib.timeout_add(interval_ms, self._on_live_poll_tick)
+        self._ensure_live_anim_timer()
+
+    def _ensure_live_anim_timer(self) -> None:
+        if self.live_monitoring and not self._is_closing and self.canvas.has_live_streams():
+            if not self._live_anim_timer_id:
+                self._live_anim_timer_id = GLib.timeout_add(55, self._on_live_anim_tick)
+        elif self._live_anim_timer_id:
+            GLib.source_remove(self._live_anim_timer_id)
+            self._live_anim_timer_id = 0
+
+    def _on_live_anim_tick(self) -> bool:
+        if self._is_closing or not self.live_monitoring or not self.canvas.advance_live_animation():
+            self._live_anim_timer_id = 0
+            return False
+        return True
+
+    def _on_live_poll_tick(self) -> bool:
+        if self._is_closing or not self.live_monitoring:
+            self._live_poll_timer_id = 0
+            return False
+        if self._live_poll_in_flight or self.snap is None or self.vm is None:
+            return True
+        self._live_poll_in_flight = True
+        transport = self.transport
+        snap_ref = self.snap
+        vm_ref = self.vm
+        sudo_dbg = self.use_sudo_debugfs
+
+        def worker() -> None:
+            live = probe_live_audio_state(transport, snap_ref, use_sudo_debugfs=sudo_dbg)
+            GLib.idle_add(self._on_live_poll_finished, snap_ref, vm_ref, live)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _on_live_poll_finished(
+        self,
+        snap_ref: MachineAudioSnapshot,
+        vm_ref: UcmGraphViewModel,
+        live: LiveAudioState,
+    ) -> bool:
+        self._live_poll_in_flight = False
+        if self._is_closing or self.snap is not snap_ref or self.vm is not vm_ref:
+            return False
+        if not live.ok:
+            self._live_poll_failures += 1
+            if self._live_poll_failures >= 3:
+                self.append_log(f"[WARN] Live monitor paused ({live.error or 'probe failed'}).")
+                self.live_monitor_btn.set_active(False)
+            return False
+
+        self._live_poll_failures = 0
+        changed = apply_live_audio_state(self.snap, self.vm, live)
+        if changed:
+            self.canvas._edge_version += 1
+            self.left_panel.update_live_inventory()
+            self.right_inspector.refresh_live_selection()
+            self.canvas.queue_draw()
+
+            act_pcms = [
+                f"{n.title}{f' ({n.out_fmt_badge or n.in_fmt_badge})' if (n.out_fmt_badge or n.in_fmt_badge) else ''}"
+                for n in self.vm.nodes.values()
+                if n.class_category == "PCM" and n.stream_active
+            ]
+            act_eps = [
+                n.title
+                for n in self.vm.nodes.values()
+                if n.class_category == "Endpoint" and n.stream_active
+            ]
+            if act_pcms or act_eps:
+                summary = f"Active: {', '.join(act_pcms) or '(no PCM)'} -> {', '.join(act_eps) or '(no Endpoint)'}"
+            else:
+                summary = "All streams idle"
+            if summary != self._last_live_summary:
+                self._last_live_summary = summary
+                self.append_log(f"[LIVE] {summary}")
+
+        self._ensure_live_anim_timer()
+        return False
 
     def _apply_ucm_overlay_and_redraw(self, auto_fit: bool = False) -> None:
         if not self.vm:
@@ -669,6 +820,121 @@ class SofUcmMainWindow(Gtk.ApplicationWindow):
 
     def _on_canvas_node_selected(self, node: Optional[GraphNode]) -> None:
         self.right_inspector.show_graph_node(node)
+        self._sync_vu_to_inspector()
+
+    def _on_canvas_pcm_action(self, node: GraphNode, action: str) -> None:
+        self.canvas.renderer.selected_node_id = node.id
+        self.right_inspector.show_graph_node(node)
+        if action == "toggle":
+            if self.audio_session is not None and self.audio_session.config.node_id == node.id:
+                self._stop_audio_session()
+            else:
+                cfg = self.right_inspector.build_config_for_pcm_node(node)
+                if cfg:
+                    self._on_start_pcm_audio(cfg)
+        self._sync_vu_to_inspector()
+
+    def _on_start_pcm_audio(self, config: PcmAudioConfig) -> None:
+        if self._is_closing:
+            return
+        if self.audio_session is not None and self.audio_session.is_active:
+            self._pending_audio_config = config
+            self.audio_session.stop()
+            self._last_audio_status = f"Stopping previous stream before starting {config.alsa_dev}..."
+            self._sync_vu_to_inspector()
+            return
+        self._start_audio_session(config)
+
+    def _on_stop_pcm_audio(self) -> None:
+        self._stop_audio_session()
+
+    def _on_update_playback_params(self, freq_hz: float, gain_db: float) -> None:
+        if self.audio_session is not None and self.audio_session.is_active:
+            self.audio_session.set_playback_params(freq_hz=freq_hz, gain_db=gain_db)
+
+    def _start_audio_session(self, config: PcmAudioConfig) -> None:
+        self._pending_audio_config = None
+        session_holder: List[Optional[PcmAudioSession]] = [None]
+
+        def _done(ok: bool, message: str) -> None:
+            GLib.idle_add(self._on_pcm_audio_finished, session_holder[0], ok, message)
+
+        sess = PcmAudioSession(self.transport, config, on_finished=_done)
+        session_holder[0] = sess
+        self.audio_session = sess
+        self._last_audio_status = f"Starting on {config.alsa_dev}..."
+        self._sync_vu_to_inspector()
+        self._ensure_vu_timer()
+        if config.direction == "playback":
+            self.append_log(
+                f"[AUDIO] Playback sine {config.freq_hz:.0f} Hz @ {config.gain_db:.0f} dBFS "
+                f"on {config.alsa_dev} ({config.rate} Hz, {config.channels}ch, {config.fmt})"
+            )
+        else:
+            self.append_log(
+                f"[AUDIO] Capturing {config.alsa_dev} ({config.rate} Hz, {config.channels}ch, {config.fmt}) "
+                f"-> {config.capture_path}"
+            )
+        GLib.timeout_add(180, self._kick_live_poll_once)
+
+    def _stop_audio_session(self) -> None:
+        self._pending_audio_config = None
+        if self.audio_session is not None:
+            self.audio_session.stop()
+            self._last_audio_status = "Stopping..."
+            self._sync_vu_to_inspector()
+
+    def _on_pcm_audio_finished(
+        self,
+        sess: Optional[PcmAudioSession],
+        ok: bool,
+        message: str,
+    ) -> bool:
+        if self.audio_session is not sess:
+            return False
+        self.audio_session = None
+        self._last_audio_status = message
+        self.append_log(f"[{'AUDIO' if ok else 'ERR'}] {message}")
+        self._sync_vu_to_inspector()
+        if self._pending_audio_config is not None and not self._is_closing:
+            cfg = self._pending_audio_config
+            self._pending_audio_config = None
+            self._start_audio_session(cfg)
+            return False
+        if not self._is_closing:
+            GLib.timeout_add(180, self._kick_live_poll_once)
+        return False
+
+    def _kick_live_poll_once(self) -> bool:
+        if not self._is_closing and self.live_monitoring:
+            self._on_live_poll_tick()
+        return False
+
+    def _ensure_vu_timer(self) -> None:
+        if not self._is_closing and not self._vu_timer_id:
+            self._vu_timer_id = GLib.timeout_add(40, self._on_vu_tick)
+
+    def _sync_vu_to_inspector(self) -> bool:
+        if self.audio_session is not None:
+            vu = self.audio_session.snapshot()
+            verb = "Playing" if vu.direction == "playback" else "Capturing"
+            desc = f"{verb} {vu.alsa_dev}"
+            return self.right_inspector.set_audio_session_state(
+                vu.node_id, desc, vu.status_text, vu
+            )
+        return self.right_inspector.set_audio_session_state(
+            None, "", self._last_audio_status, None
+        )
+
+    def _on_vu_tick(self) -> bool:
+        if self._is_closing:
+            self._vu_timer_id = 0
+            return False
+        still_decaying = self._sync_vu_to_inspector()
+        if self.audio_session is not None or still_decaying:
+            return True
+        self._vu_timer_id = 0
+        return False
 
     def _on_trace_node(self, node: GraphNode) -> None:
         if not self.vm:

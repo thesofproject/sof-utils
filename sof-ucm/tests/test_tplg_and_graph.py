@@ -9,14 +9,22 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
+from sof_ucm.audio_io import (
+    PcmAudioConfig,
+    PcmAudioSession,
+    analyze_pcm_chunk,
+    generate_sine_chunk,
+)
 from sof_ucm.discovery import (
     LocalTransport,
     SshTransport,
     discover_cards,
     discover_machine_audio,
     parse_amixer_contents,
+    parse_live_audio_probe,
 )
 from sof_ucm.graph_builder import (
+    apply_live_audio_state,
     apply_ucm_overlay_to_graph,
     build_end_to_end_graph,
     trace_reachable_from_node,
@@ -26,6 +34,8 @@ from sof_ucm.layout import layout_end_to_end_graph
 from sof_ucm.model import (
     DapmEdgeInfo,
     DapmWidgetInfo,
+    HdaCodecInfo,
+    HdaCodecNodeInfo,
     KcontrolInfo,
     MachineAudioSnapshot,
     PcmDeviceInfo,
@@ -317,6 +327,120 @@ class TestGraphAndRender(unittest.TestCase):
         self.assertLess(vm.nodes["dapm:card:Headphone"].y, vm.nodes["dapm:card:Speaker"].y)
         self.assertLess(vm.nodes["dapm:card:Speaker"].y, vm.nodes["dapm:card:Headset Mic"].y)
 
+    def test_live_probe_and_incremental_graph_propagation(self) -> None:
+        snap = MachineAudioSnapshot(
+            target_label="test-live",
+            card=SoundCardInfo(card_id=0, id="sofsdw", driver="sof-soundwire", name="sof-soundwire", longname="wcl", components=""),
+            pcms=[
+                PcmDeviceInfo(card_id=0, device_id=0, direction="playback", id="Jack Out", name="Jack Out"),
+                PcmDeviceInfo(card_id=0, device_id=2, direction="playback", id="Speaker", name="Speaker"),
+            ],
+            dapm_widgets=[
+                DapmWidgetInfo(name="pipeline.0", component="0000:00:1f.3", widget_type="scheduler", power=0),
+                DapmWidgetInfo(name="Jack Out", component="0000:00:1f.3", widget_type="aif_in", power=0),
+                DapmWidgetInfo(name="Speaker", component="0000:00:1f.3", widget_type="aif_in", power=0),
+                DapmWidgetInfo(name="rt722 HP", component="sdw0", widget_type="hp", power=0),
+                DapmWidgetInfo(name="rt722 SPK", component="sdw0", widget_type="spk", power=0),
+                DapmWidgetInfo(name="Headphone", component="card", widget_type="hp", power=0),
+                DapmWidgetInfo(name="Speaker", component="card", widget_type="spk", power=0),
+            ],
+            dapm_edges=[
+                DapmEdgeInfo(src_name="Jack Out", src_comp="0000:00:1f.3", dst_name="rt722 HP", dst_comp="sdw0"),
+                DapmEdgeInfo(src_name="rt722 HP", src_comp="sdw0", dst_name="Headphone", dst_comp="card"),
+                DapmEdgeInfo(src_name="Speaker", src_comp="0000:00:1f.3", dst_name="rt722 SPK", dst_comp="sdw0"),
+                DapmEdgeInfo(src_name="rt722 SPK", src_comp="sdw0", dst_name="Speaker", dst_comp="card"),
+            ],
+            hda_codecs=[
+                HdaCodecInfo(
+                    address=2,
+                    name="Intel HDMI",
+                    nodes=[
+                        HdaCodecNodeInfo(nid=0x03, wtype="Audio Output", power="D3", converter_stream=0),
+                        HdaCodecNodeInfo(
+                            nid=0x05,
+                            wtype="Pin Complex",
+                            pin_default="[Jack] Digital Out at Int HDMI",
+                            pin_ctls="0x00:",
+                            power="D3",
+                            connections=[0x03],
+                            active_conn=0x03,
+                        ),
+                    ],
+                )
+            ],
+            dapm_available=True,
+        )
+        vm = build_end_to_end_graph(snap)
+        self.assertFalse(vm.nodes["pcm:playback:2"].stream_active)
+        self.assertFalse(vm.nodes["dapm:card:Speaker"].stream_active)
+
+        probe_active = """
+===PCMS===
+@@PCM:pcm2p:sub0:status@@
+state: RUNNING
+hw_ptr      : 1024
+appl_ptr    : 2048
+delay       : 1024
+@@PCM:pcm2p:sub0:hw_params@@
+access: RW_INTERLEAVED
+format: S32_LE
+channels: 2
+rate: 48000 (48000/1)
+period_size: 480
+buffer_size: 1920
+===DAPM_PWR===
+@@W:sdw0::rt722 SPK|rt722 SPK: On  in 1 out 0| stream Speaker Playback active
+@@W:card::Speaker|Speaker: On  in 1 out 0|
+===CODECS_PWR===
+@@CODEC:codec#2@@
+Codec: Intel HDMI
+Address: 2
+Node 0x03 [Audio Output] wcaps 0x6611: 8-Channels Digital
+  Converter: stream=1, channel=0
+  Power: setting=D0 actual=D0
+Node 0x05 [Pin Complex] wcaps 0x40778d: Pin Digital
+  Pin-ctls: 0x40: OUT
+  Power: setting=D0 actual=D0
+  Connection: 1
+     0x03*
+===AMIXER===
+numid=1,iface=MIXER,name='Master Playback Volume'
+  ; type=INTEGER,access=rw---R--,values=1,min=0,max=87,step=0
+  : values=64
+"""
+        live = parse_live_audio_probe(probe_active, card_id=0)
+        self.assertIn((2, "playback"), live.pcm_statuses)
+        self.assertTrue(live.pcm_statuses[(2, "playback")].is_running)
+        self.assertEqual(live.pcm_statuses[(2, "playback")].active_rate, 48000)
+        self.assertEqual(live.dapm_states[("rt722 SPK", "sdw0")], (1, True))
+        self.assertEqual(live.hda_states[("ehdaudio0D2", 0x03)], ("D0", 1, "", None))
+        self.assertEqual(live.hda_states[("ehdaudio0D2", 0x05)], ("D0", 0, "0x40: OUT", 0x03))
+
+        changed = apply_live_audio_state(snap, vm, live)
+        self.assertTrue(changed)
+        self.assertTrue(vm.nodes["pcm:playback:2"].stream_active)
+        self.assertTrue(vm.nodes["dapm:sdw0:rt722 SPK"].stream_active)
+        self.assertTrue(vm.nodes["dapm:card:Speaker"].stream_active)
+        self.assertTrue(vm.nodes["hda:ehdaudio0D2:0x03"].stream_active)
+        self.assertTrue(vm.nodes["hda:ehdaudio0D2:0x05"].powered)
+        self.assertFalse(vm.nodes["pcm:playback:0"].stream_active)
+        self.assertFalse(vm.nodes["dapm:card:Headphone"].stream_active)
+        self.assertIn("48kHz 2ch S32_LE", vm.nodes["pcm:playback:2"].out_fmt_badge)
+
+        # Applying identical idle probe twice: first clears active, second reports no change
+        live_idle = parse_live_audio_probe(
+            "===PCMS===\n===DAPM_PWR===\n@@W:sdw0::rt722 SPK|rt722 SPK: Off  in 0 out 0|\n@@W:card::Speaker|Speaker: Off  in 0 out 0|\n"
+            "===CODECS_PWR===\n@@CODEC:codec#2@@\nCodec: Intel HDMI\nAddress: 2\nNode 0x03 [Audio Output]\n  Converter: stream=0, channel=0\n  Power: setting=D3 actual=D3\nNode 0x05 [Pin Complex]\n  Pin-ctls: 0x00:\n  Power: setting=D3 actual=D3\n"
+            "===AMIXER===\n",
+            card_id=0,
+        )
+        self.assertTrue(apply_live_audio_state(snap, vm, live_idle))
+        self.assertFalse(vm.nodes["pcm:playback:2"].stream_active)
+        self.assertFalse(vm.nodes["dapm:card:Speaker"].stream_active)
+        self.assertFalse(vm.nodes["hda:ehdaudio0D2:0x03"].stream_active)
+        self.assertFalse(vm.nodes["hda:ehdaudio0D2:0x05"].powered)
+        self.assertFalse(apply_live_audio_state(snap, vm, live_idle))
+
     def test_tplg_multi_link_and_bounds_safety(self) -> None:
         def make_hdr(hdr_type: int, payload: bytes, count: int = 1) -> bytes:
             return struct.pack("<9I", SND_SOC_TPLG_MAGIC, 5, 0, hdr_type, 36, 0, len(payload), 0, count) + payload
@@ -391,6 +515,90 @@ class TestGraphAndRender(unittest.TestCase):
         canvas._ensure_edge_texture(vm)
         key2 = canvas._edge_tex_key
         self.assertNotEqual(key1, key2)
+
+    def test_audio_io_sine_vu_and_mock_streaming(self) -> None:
+        import subprocess
+        import threading
+        import wave
+
+        # 1. Verify S16_LE & S32_LE sine wave generation, phase continuity, and VU levels
+        for fmt in ("S16_LE", "S32_LE"):
+            chunk1, phase1 = generate_sine_chunk(0.0, 2400, 48000, 2, fmt, 1000.0, -12.0)
+            chunk2, _phase2 = generate_sine_chunk(phase1, 2400, 48000, 2, fmt, 1000.0, -12.0)
+            lv1 = analyze_pcm_chunk(chunk1 + chunk2, fmt, 2)
+            self.assertEqual(len(lv1), 2)
+            for rms_db, peak_db, clipped in lv1:
+                self.assertAlmostEqual(peak_db, -12.0, delta=0.3)
+                self.assertAlmostEqual(rms_db, -15.01, delta=0.3)
+                self.assertFalse(clipped)
+
+        # Verify full-scale clipping detection and silent floor
+        clip_chunk, _ = generate_sine_chunk(0.0, 1024, 48000, 2, "S16_LE", 1000.0, 0.0)
+        clip_lv = analyze_pcm_chunk(clip_chunk, "S16_LE", 2)
+        self.assertTrue(all(c for _, _, c in clip_lv))
+
+        sil_chunk, _ = generate_sine_chunk(0.0, 512, 48000, 2, "S16_LE", 1000.0, -96.0)
+        sil_lv = analyze_pcm_chunk(sil_chunk, "S16_LE", 2)
+        for rms_db, peak_db, clipped in sil_lv:
+            self.assertLessEqual(rms_db, -90.0)
+            self.assertLessEqual(peak_db, -90.0)
+            self.assertFalse(clipped)
+
+        # 2. Mock Transport exercising PcmAudioSession playback and capture threads + WAV output
+        class _MockStreamTransport(LocalTransport):
+            def popen(self, command, stdin=None, stdout=None, stderr=None):
+                if "aplay" in command:
+                    py = "import sys; sys.stdin.buffer.read()"
+                else:
+                    py = (
+                        "import math, struct, sys; "
+                        "buf = b''.join(struct.pack('<hh', int(10000*math.sin(2*math.pi*440*i/48000)), "
+                        "int(10000*math.sin(2*math.pi*440*i/48000))) for i in range(4800)); "
+                        "sys.stdout.buffer.write(buf); sys.stdout.buffer.flush()"
+                    )
+                return subprocess.Popen([sys.executable, "-c", py], stdin=stdin, stdout=stdout, stderr=stderr)
+
+        tr = _MockStreamTransport()
+        pb_done = threading.Event()
+        pb_res = {}
+        pb_cfg = PcmAudioConfig(
+            direction="playback", card_id=0, device_id=2, rate=48000, channels=2,
+            fmt="S16_LE", freq_hz=440.0, gain_db=-12.0, duration_s=0.12,
+        )
+        pb = PcmAudioSession(
+            tr, pb_cfg, on_finished=lambda ok, msg: (pb_res.update(ok=ok, msg=msg), pb_done.set())
+        )
+        pb.set_playback_params(freq_hz=880.0, gain_db=-6.0)
+        self.assertTrue(pb_done.wait(timeout=5.0))
+        pb.wait(timeout=2.0)
+        self.assertTrue(pb_res.get("ok"), pb_res)
+        vu_pb = pb.snapshot()
+        self.assertFalse(vu_pb.active)
+        self.assertGreater(vu_pb.frames_processed, 0)
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            wav_path = tf.name
+        try:
+            cap_done = threading.Event()
+            cap_res = {}
+            cap_cfg = PcmAudioConfig(
+                direction="capture", card_id=0, device_id=1, rate=48000, channels=2,
+                fmt="S16_LE", capture_path=wav_path, duration_s=0.10,
+            )
+            cap = PcmAudioSession(
+                tr, cap_cfg, on_finished=lambda ok, msg: (cap_res.update(ok=ok, msg=msg), cap_done.set())
+            )
+            self.assertTrue(cap_done.wait(timeout=5.0))
+            cap.wait(timeout=2.0)
+            self.assertTrue(cap_res.get("ok"), cap_res)
+            with wave.open(wav_path, "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 2)
+                self.assertEqual(wf.getframerate(), 48000)
+                self.assertEqual(wf.getsampwidth(), 2)
+                self.assertGreater(wf.getnframes(), 0)
+        finally:
+            if os.path.exists(wav_path):
+                os.unlink(wav_path)
 
 
 if __name__ == "__main__":

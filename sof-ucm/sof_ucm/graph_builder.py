@@ -4,7 +4,10 @@
 from __future__ import annotations
 from collections import defaultdict, deque
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:
+    from .discovery import LiveAudioState
 
 from .model import (
     DapmWidgetInfo,
@@ -384,6 +387,9 @@ def build_end_to_end_graph(
 
     # 6. Attach Kcontrols to Edges and Owning Nodes
     _attach_kcontrols(snap, vm, pcm_node_by_dev_dir, tplg_node_by_wname, hda_ctl_to_nid, include_readonly_masks)
+
+    # 6b. Highlight any currently running PCM -> Endpoint paths immediately on load
+    _propagate_live_streams(snap, vm, has_live_dapm=snap.dapm_available)
 
     # 7. Prune completely isolated non-PCM nodes that have zero edges and zero child kcontrols
     if vm.edges:
@@ -1124,3 +1130,355 @@ def _trace_between(
         return path_nodes, path_edges
 
     return set(), set()
+
+
+def _fmt_pcm_badge(p: PcmDeviceInfo) -> str:
+    if not p.active_rate and not p.active_format:
+        return ""
+    parts: List[str] = []
+    if p.active_rate:
+        parts.append(f"{p.active_rate // 1000}kHz" if p.active_rate % 1000 == 0 else f"{p.active_rate}Hz")
+    if p.active_channels:
+        parts.append(f"{p.active_channels}ch")
+    if p.active_format:
+        parts.append(p.active_format)
+    return " ".join(parts)
+
+
+def _node_allows_live_flow(vm: UcmGraphViewModel, node: GraphNode) -> bool:
+    """Return False if an Endpoint has an explicit mute switch turned OFF."""
+    if node.class_category != "Endpoint":
+        return True
+    has_sw = False
+    any_on = False
+    for cn in vm.nodes.values():
+        if cn.class_category != "Control" or cn.parent_node_id != node.id or not cn.kcontrol:
+            continue
+        k = cn.kcontrol
+        low = k.name.lower()
+        if k.ctl_type == "BOOLEAN" and ("switch" in low or "mute" in low) and "jack" not in low:
+            has_sw = True
+            if any(bool(v) for v in k.values):
+                any_on = True
+    return (not has_sw) or any_on
+
+
+def _build_hda_node_lookup(snap: MachineAudioSnapshot) -> Dict[str, HdaCodecNodeInfo]:
+    out: Dict[str, HdaCodecNodeInfo] = {}
+    for codec in snap.hda_codecs:
+        comp_id = f"ehdaudio0D{codec.address}"
+        for hn in codec.nodes:
+            out[f"hda:{comp_id}:0x{hn.nid:02x}"] = hn
+    return out
+
+
+def _edge_permits_live_flow(
+    vm: UcmGraphViewModel,
+    e: GraphEdge,
+    has_live_dapm: bool,
+    hda_by_vm_nid: Dict[str, HdaCodecNodeInfo],
+) -> bool:
+    u = vm.nodes.get(e.source_node)
+    v = vm.nodes.get(e.sink_node)
+    if not u or not v:
+        return False
+    if e.kcontrol and e.kcontrol.ctl_type == "BOOLEAN":
+        if not any(bool(val) for val in e.kcontrol.values):
+            return False
+    if has_live_dapm and u.dapm_widget and v.dapm_widget:
+        if not (u.powered and v.powered):
+            return False
+    hu = hda_by_vm_nid.get(u.id)
+    hv = hda_by_vm_nid.get(v.id)
+    if hu and hv and hv.active_conn is not None and len(hv.connections) > 1:
+        if hv.active_conn != hu.nid:
+            return False
+    if not _node_allows_live_flow(vm, u) or not _node_allows_live_flow(vm, v):
+        return False
+    return True
+
+
+def _propagate_live_streams(
+    snap: MachineAudioSnapshot,
+    vm: UcmGraphViewModel,
+    has_live_dapm: bool = False,
+) -> None:
+    """Propagate live active state from RUNNING PCMs through permitted edges to Endpoints."""
+    hda_by_vm_nid = _build_hda_node_lookup(snap)
+    for e in vm.edges:
+        e.is_active = False
+
+    running_pb: List[str] = []
+    running_cap: List[str] = []
+    for nid, n in vm.nodes.items():
+        if n.class_category == "PCM" and n.pcm_info:
+            n.stream_active = bool(n.pcm_info.is_running)
+            if n.pcm_info.is_running:
+                if n.pcm_info.direction == "playback":
+                    running_pb.append(nid)
+                else:
+                    running_cap.append(nid)
+        elif n.class_category != "Control":
+            hn = hda_by_vm_nid.get(nid)
+            if n.dapm_widget and has_live_dapm:
+                n.stream_active = bool(n.dapm_widget.stream_active)
+            elif hn is not None:
+                n.stream_active = hn.wtype == "Audio Output" and hn.converter_stream > 0 and hn.power == "D0"
+            else:
+                n.stream_active = False
+
+    if not running_pb and not running_cap:
+        # Still highlight powered DAPM paths if any DAPM route is actively powered
+        if has_live_dapm:
+            for e in vm.edges:
+                u = vm.nodes.get(e.source_node)
+                v = vm.nodes.get(e.sink_node)
+                if u and v and u.dapm_widget and v.dapm_widget and u.powered and v.powered:
+                    if e.kcontrol and e.kcontrol.ctl_type == "BOOLEAN" and not any(bool(x) for x in e.kcontrol.values):
+                        continue
+                    e.is_active = True
+        return
+
+    fwd_edges: Dict[str, List[GraphEdge]] = defaultdict(list)
+    rev_edges: Dict[str, List[GraphEdge]] = defaultdict(list)
+    for e in vm.edges:
+        if _edge_permits_live_flow(vm, e, has_live_dapm=has_live_dapm, hda_by_vm_nid=hda_by_vm_nid):
+            fwd_edges[e.source_node].append(e)
+            rev_edges[e.sink_node].append(e)
+
+    active_nodes: Set[str] = set()
+    active_edges: Set[str] = set()
+
+    # Playback: PCM -> ... -> Endpoint
+    if running_pb:
+        reach_pb: Set[str] = set(running_pb)
+        q = deque(running_pb)
+        while q:
+            u = q.popleft()
+            for e in fwd_edges[u]:
+                if e.sink_node not in reach_pb:
+                    reach_pb.add(e.sink_node)
+                    q.append(e.sink_node)
+        hit_eps = {nid for nid in reach_pb if vm.nodes[nid].class_category == "Endpoint"}
+        if hit_eps:
+            back: Set[str] = set(hit_eps)
+            q2 = deque(hit_eps)
+            while q2:
+                v = q2.popleft()
+                for e in rev_edges[v]:
+                    if e.source_node in reach_pb and e.source_node not in back:
+                        back.add(e.source_node)
+                        q2.append(e.source_node)
+            pb_path = reach_pb & back
+        else:
+            pb_path = reach_pb
+        active_nodes.update(pb_path)
+        for e in vm.edges:
+            if (
+                e.source_node in pb_path
+                and e.sink_node in pb_path
+                and _edge_permits_live_flow(vm, e, has_live_dapm, hda_by_vm_nid)
+            ):
+                active_edges.add(e.id)
+
+    # Capture: Endpoint -> ... -> PCM
+    if running_cap:
+        reach_cap: Set[str] = set(running_cap)
+        q = deque(running_cap)
+        while q:
+            v = q.popleft()
+            for e in rev_edges[v]:
+                if e.source_node not in reach_cap:
+                    reach_cap.add(e.source_node)
+                    q.append(e.source_node)
+        hit_eps = {nid for nid in reach_cap if vm.nodes[nid].class_category == "Endpoint"}
+        if hit_eps:
+            fwd_cap: Set[str] = set(hit_eps)
+            q2 = deque(hit_eps)
+            while q2:
+                u = q2.popleft()
+                for e in fwd_edges[u]:
+                    if e.sink_node in reach_cap and e.sink_node not in fwd_cap:
+                        fwd_cap.add(e.sink_node)
+                        q2.append(e.sink_node)
+            cap_path = reach_cap & fwd_cap
+        else:
+            cap_path = reach_cap
+        active_nodes.update(cap_path)
+        for e in vm.edges:
+            if (
+                e.source_node in cap_path
+                and e.sink_node in cap_path
+                and _edge_permits_live_flow(vm, e, has_live_dapm, hda_by_vm_nid)
+            ):
+                active_edges.add(e.id)
+
+    for nid in active_nodes:
+        n = vm.nodes[nid]
+        n.stream_active = True
+        if not has_live_dapm or not n.dapm_widget:
+            n.powered = True
+    for e in vm.edges:
+        if e.id in active_edges:
+            e.is_active = True
+
+
+def _live_visual_signature(snap: MachineAudioSnapshot, vm: UcmGraphViewModel) -> Tuple[Any, ...]:
+    return (
+        tuple(
+            (
+                nid,
+                n.powered,
+                n.stream_active,
+                n.subtitle,
+                tuple(n.badges),
+                n.out_fmt_badge,
+                n.in_fmt_badge,
+            )
+            for nid, n in vm.nodes.items()
+        ),
+        tuple((e.id, e.is_active) for e in vm.edges),
+        tuple((pid, c.powered) for pid, c in vm.containers.items()),
+        tuple((k.numid, tuple(k.values)) for k in snap.kcontrols),
+    )
+
+
+def apply_live_audio_state(
+    snap: MachineAudioSnapshot,
+    vm: UcmGraphViewModel,
+    live: LiveAudioState,
+) -> bool:
+    """Apply incremental live PCM/DAPM/HDA/kcontrol state to snap and vm. Returns True if changed."""
+    if not live.ok or not vm.nodes:
+        return False
+
+    prev_sig = _live_visual_signature(snap, vm)
+
+    # 1. Update PCMs
+    for p in snap.pcms:
+        lp = live.pcm_statuses.get((p.device_id, p.direction))
+        if lp is not None:
+            p.state_str = lp.state_str
+            p.is_running = lp.is_running
+            p.active_format = lp.active_format
+            p.active_channels = lp.active_channels
+            p.active_rate = lp.active_rate
+            p.period_size = lp.period_size
+            p.buffer_size = lp.buffer_size
+        else:
+            p.state_str = "CLOSED"
+            p.is_running = False
+            p.active_format = ""
+            p.active_channels = 0
+            p.active_rate = 0
+            p.period_size = 0
+            p.buffer_size = 0
+
+        pn = vm.nodes.get(f"pcm:{p.direction}:{p.device_id}")
+        if pn:
+            is_open = p.state_str not in ("CLOSED", "DISCONNECTED", "")
+            pn.powered = p.is_running or is_open
+            pn.stream_active = p.is_running
+            fmt_str = _fmt_pcm_badge(p)
+            sub_parts = [p.alsa_dev, p.state_str]
+            if fmt_str:
+                sub_parts.append(fmt_str)
+            pn.subtitle = " • ".join(sub_parts)
+            pn.badges = [p.alsa_dev, p.state_str]
+            pn.out_fmt_badge = fmt_str if p.direction == "playback" else ""
+            pn.in_fmt_badge = fmt_str if p.direction == "capture" else ""
+
+    # 2. Update Kcontrol values
+    for k in snap.kcontrols:
+        if k.numid in live.kcontrol_vals:
+            k.values = list(live.kcontrol_vals[k.numid])
+
+    # 3. Update DAPM widget states
+    has_live_dapm = bool(live.dapm_states)
+    dapm_by_name: Dict[str, Tuple[int, bool]] = {}
+    if has_live_dapm:
+        for (wname, _comp), st in live.dapm_states.items():
+            dapm_by_name[wname] = st
+        comp_pwr_cnt: Dict[str, int] = defaultdict(int)
+        for dw in snap.dapm_widgets:
+            st = live.dapm_states.get((dw.name, dw.component))
+            if st is not None:
+                dw.power, dw.stream_active = st
+            if dw.power > 0:
+                comp_pwr_cnt[dw.component] += 1
+        for ci in snap.dapm_components:
+            ci.powered_count = comp_pwr_cnt.get(ci.name, 0)
+
+    # 4. Update HDA codec states
+    hda_by_vm_nid = _build_hda_node_lookup(snap)
+    if live.hda_states:
+        for n in vm.nodes.values():
+            hn = hda_by_vm_nid.get(n.id)
+            if hn is not None and n.component:
+                hst = live.hda_states.get((n.component, hn.nid))
+                if hst is not None:
+                    pwr_s, conv_st, pinctl, act_conn = hst
+                    hn.power = pwr_s
+                    hn.converter_stream = conv_st
+                    hn.pin_ctls = pinctl
+                    if act_conn is not None:
+                        hn.active_conn = act_conn
+                    if "Pin" in hn.wtype:
+                        n.powered = (("OUT" in pinctl or "IN" in pinctl) and pwr_s == "D0") or pwr_s == "D0"
+                    elif "Output" in hn.wtype or "Input" in hn.wtype:
+                        n.powered = (conv_st > 0 and pwr_s == "D0")
+                    else:
+                        n.powered = pwr_s == "D0"
+                    n.badges = [b for b in n.badges if b not in ("D0", "D3")] + [pwr_s]
+
+    # Sync Widget / Codec / Endpoint node power & badges
+    for n in vm.nodes.values():
+        if n.class_category in ("PCM", "Control"):
+            continue
+        if n.dapm_widget is not None:
+            dw = n.dapm_widget
+            n.powered = dw.power > 0
+            n.stream_active = dw.stream_active
+            n.subtitle = f"{dw.widget_type} • {dw.component} • {'ON' if n.powered else 'OFF'}"
+            n.badges = [dw.widget_type.upper(), "ON" if n.powered else "OFF"]
+        elif n.class_category == "Widget" and has_live_dapm:
+            st = dapm_by_name.get(n.title)
+            if st is not None:
+                pwr, s_act = st
+                n.powered = pwr > 0
+                n.stream_active = s_act
+                n.badges = [b for b in n.badges if b not in ("ON", "OFF")] + ["ON" if n.powered else "OFF"]
+                if " • ON" in n.subtitle:
+                    n.subtitle = n.subtitle.replace(" • ON", " • OFF") if not n.powered else n.subtitle
+                elif " • OFF" in n.subtitle and n.powered:
+                    n.subtitle = n.subtitle.replace(" • OFF", " • ON")
+        elif n.class_category == "Endpoint" and n.id not in hda_by_vm_nid and not n.dapm_widget:
+            # Synthesized endpoints reset powered each tick before propagation
+            n.powered = False
+
+    # Update Endpoint Jack plug status badges cleanly
+    jack_plugged_by_ep: Dict[str, bool] = {}
+    for n in vm.nodes.values():
+        if n.class_category == "Control" and n.parent_node_id and n.kcontrol:
+            if "jack" in n.kcontrol.name.lower() and n.kcontrol.ctl_type == "BOOLEAN":
+                jack_plugged_by_ep[n.parent_node_id] = any(bool(v) for v in n.kcontrol.values)
+    for ep_id, plugged in jack_plugged_by_ep.items():
+        ep = vm.nodes.get(ep_id)
+        if ep:
+            ep.badges = [b for b in ep.badges if b != "PLUGGED"] + (["PLUGGED"] if plugged else [])
+
+    # 5. Propagate end-to-end active PCM <-> Endpoint signal paths
+    _propagate_live_streams(snap, vm, has_live_dapm=has_live_dapm)
+
+    # 6. Update PipelineContainer powered status
+    members_by_pid: Dict[int, List[GraphNode]] = defaultdict(list)
+    for n in vm.nodes.values():
+        if n.pipeline_id is not None:
+            members_by_pid[n.pipeline_id].append(n)
+    for pid, cont in vm.containers.items():
+        sched_pwr = bool(has_live_dapm and dapm_by_name.get(f"pipeline.{pid}", (0, False))[0] > 0)
+        cont.powered = sched_pwr or any(
+            m.powered or m.stream_active for m in members_by_pid.get(pid, [])
+        )
+
+    return _live_visual_signature(snap, vm) != prev_sig

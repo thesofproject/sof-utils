@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import base64
+from dataclasses import dataclass, field
 import os
 import re
 import shlex
@@ -42,6 +43,15 @@ class Transport:
     def run(self, command: str, timeout: float = 10.0) -> Tuple[int, str, str]:
         raise NotImplementedError
 
+    def popen(
+        self,
+        command: str,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> subprocess.Popen:
+        raise NotImplementedError
+
     def read_text(self, path: str) -> Optional[str]:
         raise NotImplementedError
 
@@ -71,6 +81,20 @@ class LocalTransport(Transport):
             return -1, "", f"Command timed out after {timeout}s"
         except Exception as exc:
             return -1, "", str(exc)
+
+    def popen(
+        self,
+        command: str,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> subprocess.Popen:
+        return subprocess.Popen(
+            ["bash", "-c", command],
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
     def read_text(self, path: str) -> Optional[str]:
         try:
@@ -181,6 +205,22 @@ class SshTransport(Transport):
             return -1, "", f"SSH command timed out after {timeout}s"
         except Exception as exc:
             return -1, "", str(exc)
+
+    def popen(
+        self,
+        command: str,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> subprocess.Popen:
+        base = self._base_ssh_cmd()
+        full_cmd = base[:-2] + ["-T", "-e", "none"] + base[-2:] + [f"bash -c {shlex.quote(command)}"]
+        return subprocess.Popen(
+            full_cmd,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
     def read_text(self, path: str) -> Optional[str]:
         rc, out, _ = self.run(f"cat {shlex.quote(path)} 2>/dev/null", timeout=8.0)
@@ -1095,3 +1135,254 @@ def run_alsaucm_command(
     cmd_args = " ".join(shlex.quote(c) for c in commands)
     full = f"{env_pfx}alsaucm {joined} {cmd_args}"
     return transport.run(full, timeout=10.0)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Live Monitoring Probe (PCM status + DAPM power + HDA + kctls)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LivePcmStatus:
+    device_id: int
+    direction: str
+    state_str: str = "CLOSED"
+    is_running: bool = False
+    active_format: str = ""
+    active_channels: int = 0
+    active_rate: int = 0
+    period_size: int = 0
+    buffer_size: int = 0
+    hw_ptr: int = 0
+    appl_ptr: int = 0
+    delay: int = 0
+
+
+@dataclass
+class LiveAudioState:
+    card_id: int
+    pcm_statuses: Dict[Tuple[int, str], LivePcmStatus] = field(default_factory=dict)
+    dapm_states: Dict[Tuple[str, str], Tuple[int, bool]] = field(default_factory=dict)
+    hda_states: Dict[Tuple[str, int], Tuple[str, int, str, Optional[int]]] = field(default_factory=dict)
+    kcontrol_vals: Dict[int, List[Any]] = field(default_factory=dict)
+    ok: bool = True
+    error: str = ""
+
+
+def parse_live_audio_probe(raw_text: str, card_id: int) -> LiveAudioState:
+    """Parse lightweight live probe output into LiveAudioState."""
+    state = LiveAudioState(card_id=card_id)
+    sections = _split_markers(raw_text)
+
+    # 1. Active/open PCM subdevices
+    pcm_sec = sections.get("PCMS", "")
+    cur_key: Optional[Tuple[int, str, str]] = None  # (dev_id, dir, sub_name)
+    cur_kind = ""
+    sub_blocks: Dict[Tuple[int, str, str], Dict[str, str]] = {}
+    for line in pcm_sec.splitlines():
+        if line.startswith("@@PCM:") and line.endswith("@@"):
+            parts = line[6:-2].split(":", 2)
+            if len(parts) == 3:
+                m = re.match(r"^pcm(\d+)([pc])$", parts[0])
+                if m:
+                    dev_id = int(m.group(1))
+                    direction = "capture" if m.group(2) == "c" else "playback"
+                    cur_key = (dev_id, direction, parts[1])
+                    cur_kind = parts[2]
+                    sub_blocks.setdefault(cur_key, {}).setdefault(cur_kind, "")
+                    continue
+            cur_key = None
+        elif cur_key is not None:
+            sub_blocks[cur_key][cur_kind] = sub_blocks[cur_key].get(cur_kind, "") + line + "\n"
+
+    _prio = {"RUNNING": 5, "DRAINING": 4, "PAUSED": 3, "PREPARED": 2, "XRUN": 2, "SUSPENDED": 1}
+    for (dev_id, direction, _sub), parts in sub_blocks.items():
+        st_txt = parts.get("status", "")
+        st_str = "CLOSED"
+        hw_ptr = 0
+        appl_ptr = 0
+        delay = 0
+        for ln in st_txt.splitlines():
+            s = ln.strip()
+            if s.startswith("state: "):
+                st_str = s[7:].strip()
+            elif s.startswith("hw_ptr      : ") or s.startswith("hw_ptr:"):
+                try:
+                    hw_ptr = int(s.split(":", 1)[1].strip().split()[0])
+                except ValueError:
+                    pass
+            elif s.startswith("appl_ptr    : ") or s.startswith("appl_ptr:"):
+                try:
+                    appl_ptr = int(s.split(":", 1)[1].strip().split()[0])
+                except ValueError:
+                    pass
+            elif s.startswith("delay       : ") or s.startswith("delay:"):
+                try:
+                    delay = int(s.split(":", 1)[1].strip().split()[0])
+                except ValueError:
+                    pass
+
+        lp = LivePcmStatus(
+            device_id=dev_id,
+            direction=direction,
+            state_str=st_str,
+            is_running=(st_str == "RUNNING"),
+            hw_ptr=hw_ptr,
+            appl_ptr=appl_ptr,
+            delay=delay,
+        )
+        hw_txt = parts.get("hw_params", "")
+        if hw_txt and not hw_txt.strip().startswith("closed"):
+            for ln in hw_txt.splitlines():
+                if ln.startswith("format: "):
+                    lp.active_format = ln[8:].strip()
+                elif ln.startswith("channels: "):
+                    try:
+                        lp.active_channels = int(ln[10:].strip() or 0)
+                    except ValueError:
+                        pass
+                elif ln.startswith("rate: "):
+                    try:
+                        lp.active_rate = int(ln[6:].split()[0] or 0)
+                    except ValueError:
+                        pass
+                elif ln.startswith("period_size: "):
+                    try:
+                        lp.period_size = int(ln[13:].strip() or 0)
+                    except ValueError:
+                        pass
+                elif ln.startswith("buffer_size: "):
+                    try:
+                        lp.buffer_size = int(ln[13:].strip() or 0)
+                    except ValueError:
+                        pass
+
+        k = (dev_id, direction)
+        prev = state.pcm_statuses.get(k)
+        if prev is None or _prio.get(lp.state_str, 0) > _prio.get(prev.state_str, 0):
+            state.pcm_statuses[k] = lp
+
+    # 2. Compact DAPM widget power lines: @@W:comp::wname|first_line|stream_line
+    for ln in sections.get("DAPM_PWR", "").splitlines():
+        if not ln.startswith("@@W:") or "::" not in ln:
+            continue
+        rest = ln[4:]
+        comp, tail = rest.split("::", 1)
+        fields = tail.split("|", 2)
+        if len(fields) < 2:
+            continue
+        wname = fields[0]
+        if wname == "bias_level":
+            continue
+        l1 = fields[1]
+        st_ln = fields[2] if len(fields) > 2 else ""
+        pwr_txt = l1[len(f"{wname}:"):].strip() if l1.startswith(f"{wname}:") else l1.strip()
+        pwr = (2 if "(forced)" in pwr_txt else 1) if pwr_txt.startswith("On") else 0
+        s_act = st_ln.strip().endswith(" active") if st_ln else False
+        state.dapm_states[(wname, comp)] = (pwr, s_act)
+
+    # 3. Compact HDA codec state
+    codec_sec = sections.get("CODECS_PWR", "")
+    if codec_sec.strip():
+        for hda in _parse_codecs_section(codec_sec):
+            comp_key = _codec_comp_id_from_addr(hda.address)
+            for hn in hda.nodes:
+                state.hda_states[(comp_key, hn.nid)] = (
+                    hn.power,
+                    hn.converter_stream,
+                    hn.pin_ctls,
+                    hn.active_conn,
+                )
+
+    # 4. Kcontrol values
+    amixer_txt = sections.get("AMIXER", "")
+    if amixer_txt.strip():
+        for k in parse_amixer_contents(amixer_txt):
+            state.kcontrol_vals[k.numid] = k.values
+
+    return state
+
+
+def _codec_comp_id_from_addr(addr: Any) -> str:
+    if isinstance(addr, int):
+        return f"ehdaudio0D{addr}"
+    a = str(addr or "").strip()
+    if a.isdigit():
+        return f"ehdaudio0D{a}"
+    m = re.match(r"HwDep\s+ID=(\d+)\s+Dev=(\d+)", a)
+    if m:
+        return f"ehdaudio{m.group(1)}D{m.group(2)}"
+    return f"ehdaudio0D{a or '0'}"
+
+
+def probe_live_audio_state(
+    transport: Transport,
+    snap: MachineAudioSnapshot,
+    use_sudo_debugfs: bool = False,
+) -> LiveAudioState:
+    """Fast batched live probe for active PCMs, DAPM power, HDA codec power, and kcontrols."""
+    if not snap.card:
+        return LiveAudioState(card_id=0, ok=False, error="No active sound card")
+    cid = snap.card.card_id
+    sudo_pfx = "sudo -n " if use_sudo_debugfs else ""
+    asoc_dir = snap.card.asoc_card_dir or ""
+
+    parts: List[str] = [
+        f"""
+echo '===PCMS==='
+for pdir in /proc/asound/card{cid}/pcm[0-9]*[pc]; do
+  [ -d "$pdir" ] || continue
+  bn=$(basename "$pdir")
+  for sdir in "$pdir"/sub[0-9]*; do
+    [ -d "$sdir" ] || continue
+    sn=$(basename "$sdir")
+    st=$(cat "$sdir/status" 2>/dev/null)
+    case "$st" in ""|closed*) continue ;; esac
+    echo "@@PCM:$bn:$sn:status@@"
+    printf '%s\\n' "$st"
+    echo "@@PCM:$bn:$sn:hw_params@@"
+    cat "$sdir/hw_params" 2>/dev/null
+  done
+done
+echo '===AMIXER==='
+amixer -c {cid} contents 2>/dev/null
+"""
+    ]
+
+    if asoc_dir:
+        q_cdir = shlex.quote(asoc_dir)
+        parts.append(
+            f"""
+echo '===DAPM_PWR==='
+for root in /sys/kernel/debug/asoc /d/asoc; do
+  cdir="$root/"{q_cdir}
+  if {sudo_pfx}test -d "$cdir" 2>/dev/null; then
+    for dp in "$cdir/dapm" "$cdir"/*/dapm; do
+      {sudo_pfx}test -d "$dp" 2>/dev/null || continue
+      if [ "$dp" = "$cdir/dapm" ]; then comp="card"; else comp=$(basename $(dirname "$dp")); fi
+      {sudo_pfx}awk -v c="$comp" 'FNR==1 {{ if (l1 != "") print "@@W:" c "::" fn "|" l1 "|" st; fn=FILENAME; sub(/^.*\\//, "", fn); l1=$0; st=""; next }} /^ stream / {{ st=$0 }} END {{ if (l1 != "") print "@@W:" c "::" fn "|" l1 "|" st }}' "$dp"/* 2>/dev/null
+    done
+    break
+  fi
+done
+"""
+        )
+
+    if snap.hda_codecs:
+        parts.append(
+            f"""
+echo '===CODECS_PWR==='
+for cf in /proc/asound/card{cid}/codec#[0-9]*; do
+  [ -r "$cf" ] || continue
+  echo "@@CODEC:$(basename "$cf")@@"
+  awk '/^(Codec:|Address:|Node 0x|  Power:|  Converter:|  Pin-ctls:|     0x)/ {{ print }}' "$cf" 2>/dev/null
+done
+"""
+        )
+
+    rc, out, err = transport.run("\n".join(parts), timeout=5.0)
+    if rc != 0 and "===PCMS===" not in out:
+        return LiveAudioState(card_id=cid, ok=False, error=err.strip() or f"Live probe failed (rc={rc})")
+
+    live = parse_live_audio_probe(out, cid)
+    live.ok = True
+    return live

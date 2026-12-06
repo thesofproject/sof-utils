@@ -249,7 +249,8 @@ class LeftUcmPanel(Gtk.Box):
         for ep in eps:
             if flt and flt not in ep.title.lower() and flt not in ep.subtitle.lower():
                 continue
-            self.inv_store.append(ep_root, [ep.title, ep.direction, ep.id])
+            ep_st = "LIVE" if ep.stream_active else ("ON" if ep.powered else "idle")
+            self.inv_store.append(ep_root, [ep.title, f"{ep.direction} • {ep_st}", ep.id])
 
         mods = [n for n in self.vm.nodes.values() if n.class_category in ("Widget", "Codec")]
         mod_root = self.inv_store.append(None, [f"DSP / Codec Modules ({len(mods)})", "", ""])
@@ -267,6 +268,34 @@ class LeftUcmPanel(Gtk.Box):
             self.inv_store.append(k_root, [kn.title, val_s, kn.id])
 
         self.inv_tree.expand_all()
+
+    def update_live_inventory(self) -> None:
+        """Update PCM, Endpoint, Widget/Codec, and Kcontrol info columns in place cleanly."""
+        if not self.snap or not self.vm:
+            return
+        nodes = self.vm.nodes
+        it_top = self.inv_store.get_iter_first()
+        while it_top is not None:
+            it_ch = self.inv_store.iter_children(it_top)
+            while it_ch is not None:
+                nid = self.inv_store.get_value(it_ch, 2)
+                n = nodes.get(nid)
+                if n is not None:
+                    if n.class_category == "PCM" and n.pcm_info:
+                        p = n.pcm_info
+                        det = f"{p.alsa_dev} • {p.state_str}"
+                        if n.out_fmt_badge or n.in_fmt_badge:
+                            det = f"{det} • {n.out_fmt_badge or n.in_fmt_badge}"
+                    elif n.class_category == "Endpoint":
+                        ep_st = "LIVE" if n.stream_active else ("ON" if n.powered else "idle")
+                        det = f"{n.direction} • {ep_st}"
+                    elif n.class_category == "Control" and n.kcontrol:
+                        det = n.kcontrol.formatted_value()
+                    else:
+                        det = n.subtitle
+                    self.inv_store.set_value(it_ch, 1, det)
+                it_ch = self.inv_store.iter_next(it_ch)
+            it_top = self.inv_store.iter_next(it_top)
 
     def _on_verb_combo_changed(self, combo: Gtk.ComboBoxText) -> None:
         if self._suppress_signals:
