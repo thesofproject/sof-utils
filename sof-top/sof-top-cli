@@ -598,13 +598,14 @@ def format_modules_inventory_text(inv: Dict[str, Any], raw: bool = False) -> str
     fw_name = inv.get("active_fw_name") or "-"
     lib_path = inv.get("active_lib_path") or "-"
     avail_v = ", ".join(inv.get("available_versions") or []) or "none"
-    req_v = inv.get("requested_version") or "all"
+    run_v = inv.get("running_fw_version") or "unknown"
+    req_v = inv.get("requested_version") or (run_v if run_v != "unknown" else "all")
     dsp_st = inv.get("dsp_status") or ("available" if inv.get("dsp_available") else "unavailable")
 
     lines = [
         f"=== SOF MODULE INVENTORY | Active FW: {fw_path}/{fw_name} | Libs: {lib_path} ===",
         f"  DSP Query : {dsp_st}",
-        f"  FS Filter : version={req_v} | Available FS versions: {avail_v} | Files parsed: {inv.get('files_count', 0)}",
+        f"  FS Filter : running={run_v} | showing={req_v} | Available target versions: {avail_v} | Files parsed: {inv.get('files_count', 0)}",
         (
             f"  Counts    : total={summ.get('total', 0)} | "
             f"FS={summ.get('fs_total', 0)} (builtin={summ.get('fs_builtin', 0)}, llext={summ.get('fs_llext', 0)}) | "
@@ -741,7 +742,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--sof-version",
         default="",
-        help="Filter FS module listing by SOF firmware version (exact or prefix, e.g. 2.15 or 2.15.99.1)",
+        help="SOF firmware version to list for target (default: current running FW version; pass 'all' for all target versions)",
     )
     ap.add_argument(
         "--fw-dir",
@@ -752,7 +753,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--all-versions",
         action="store_true",
-        help="Scan all SOF firmware/library directories under /lib/firmware/intel when listing modules",
+        help="Scan all platforms and versions under /lib/firmware/intel and disable version filtering",
     )
     return ap.parse_args(argv)
 
@@ -791,7 +792,7 @@ def _run_modules_cmd(args: argparse.Namespace, filters: Sequence[Tuple[str, str]
         fs_inv = scan_fs_modules(
             extra_dirs=args.fw_dir,
             sof_version=args.sof_version,
-            include_all_versions=args.all_versions or bool(args.sof_version),
+            include_all_versions=args.all_versions,
         )
         fs_inv["supported"] = True
         inv = reconcile_module_inventory(

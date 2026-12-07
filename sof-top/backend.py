@@ -944,7 +944,7 @@ def parse_ipc4_modules_info(
 def match_fw_version_filter(actual: str, requested: str) -> bool:
     """Return True if actual FW version matches requested exact or prefix version."""
     req = (requested or "").strip().lstrip("vV")
-    if not req:
+    if not req or req.lower() == "all":
         return True
     act = (actual or "").strip().lstrip("vV")
     if not act:
@@ -1054,7 +1054,7 @@ def scan_fs_modules(
             if lib_path:
                 _walk_dir(os.path.join(base_root, lib_path), max_depth=3)
 
-        if include_all_versions or sof_version or (not fw_path and not lib_path):
+        if include_all_versions or (not fw_path and not lib_path):
             for base_root in ("/lib/firmware/intel", "/vendor/firmware/intel"):
                 if not os.path.isdir(base_root):
                     continue
@@ -1115,6 +1115,7 @@ def scan_fs_modules(
 def reconcile_module_inventory(
     fs_inv: Dict[str, Any],
     dsp_inv: Dict[str, Any],
+    running_fw_version: str = "",
 ) -> Dict[str, Any]:
     """Merge FS module manifests and live DSP-resident module queries by UUID/name."""
     fs_mods = list(fs_inv.get("modules") or [])
@@ -1239,13 +1240,25 @@ def reconcile_module_inventory(
         "active_fw_path": fs_inv.get("active_fw_path", ""),
         "active_fw_name": fs_inv.get("active_fw_name", ""),
         "active_lib_path": fs_inv.get("active_lib_path", ""),
+        "running_fw_version": running_fw_version or fs_inv.get("active_fw_version", ""),
         "requested_version": fs_inv.get("requested_version", ""),
-        "available_versions": fs_inv.get("available_versions", []),
+        "available_versions": sorted(
+            fs_inv.get("available_versions", []), key=_version_sort_key
+        ),
         "scanned_roots": fs_inv.get("scanned_roots", []),
         "files_count": fs_inv.get("files_count", 0),
         "libraries": dsp_libs,
         "modules": merged,
     }
+
+
+def _extract_dsp_fw_version(dsp_inv: Dict[str, Any]) -> str:
+    for lib in dsp_inv.get("libraries") or []:
+        if int(lib.get("lib_id", -1)) == 0:
+            v = str(lib.get("version", "")).strip()
+            if v and v != "0.0.0.0":
+                return v
+    return ""
 
 
 def gather_module_inventory(
@@ -1256,18 +1269,10 @@ def gather_module_inventory(
     wake_dsp: bool = False,
     include_all_versions: bool = False,
 ) -> Dict[str, Any]:
-    """Shared module inventory orchestrator for RemoteTcpBackend and LocalCdevBackend."""
+    """Shared module inventory orchestrator defaulting to running FW version & target device."""
     want_fs = scope in ("all", "fs")
     want_dsp = scope in ("all", "dsp")
-    fs_inv = (
-        backend_obj.query_fs_modules(
-            sof_version=sof_version,
-            extra_dirs=extra_dirs,
-            include_all_versions=include_all_versions or bool(sof_version),
-        )
-        if want_fs
-        else {"supported": True, "modules": []}
-    )
+
     dsp_inv = (
         backend_obj.query_dsp_modules(wake_dsp=wake_dsp)
         if want_dsp
@@ -1278,7 +1283,54 @@ def gather_module_inventory(
             "modules": [],
         }
     )
-    return reconcile_module_inventory(fs_inv, dsp_inv)
+
+    running_ver = _extract_dsp_fw_version(dsp_inv)
+    if not running_ver and hasattr(backend_obj, "query_running_fw_version"):
+        try:
+            running_ver = str(backend_obj.query_running_fw_version() or "").strip()
+            if running_ver == "0.0.0.0":
+                running_ver = ""
+        except Exception:
+            running_ver = ""
+
+    explicit_ver = (sof_version or "").strip()
+    if explicit_ver.lower() == "all":
+        effective_ver = "all"
+    elif explicit_ver:
+        effective_ver = explicit_ver
+    elif include_all_versions or extra_dirs:
+        effective_ver = ""
+    else:
+        effective_ver = running_ver
+
+    fs_inv = (
+        backend_obj.query_fs_modules(
+            sof_version=effective_ver,
+            extra_dirs=extra_dirs,
+            include_all_versions=include_all_versions,
+        )
+        if want_fs
+        else {"supported": True, "modules": []}
+    )
+
+    if not running_ver:
+        act_v = str(fs_inv.get("active_fw_version") or "").strip()
+        if act_v and act_v != "0.0.0.0":
+            running_ver = act_v
+            if want_fs and not effective_ver and not include_all_versions and not extra_dirs:
+                fs_inv["modules"] = [
+                    m
+                    for m in fs_inv.get("modules", [])
+                    if match_fw_version_filter(str(m.get("fw_version", "")), running_ver)
+                ]
+                fs_inv["requested_version"] = running_ver
+
+    if dsp_inv.get("modules") and running_ver:
+        for dm in dsp_inv["modules"]:
+            if not dm.get("fw_version"):
+                dm["fw_version"] = running_ver
+
+    return reconcile_module_inventory(fs_inv, dsp_inv, running_fw_version=running_ver)
 
 
 # -----------------------------------------------------------------------------
@@ -3028,6 +3080,17 @@ class RemoteTcpBackend:
         req = struct.pack("<IIIIII", module_id, instance_id, param_id, 0, max_size, 0)
         return self.rpc(SOF_NET_OP_IPC_LARGE_CFG, req)
 
+    def query_running_fw_version(self) -> str:
+        """Query the running SOF firmware version string from remote target info."""
+        if not self.sock and not self.connect():
+            return ""
+        st, rdata = self.rpc(SOF_NET_OP_GET_INFO)
+        if st == 0 and len(rdata) >= 40:
+            maj, min_v, mic, bld = struct.unpack_from("<HHHH", rdata, 32)
+            if (maj, min_v, mic, bld) != (0, 0, 0, 0):
+                return f"{maj}.{min_v}.{mic}.{bld}"
+        return ""
+
     def query_dsp_modules(self, wake_dsp: bool = False) -> Dict[str, Any]:
         """Query live DSP-resident libraries and module manifests via IPC4_LIBRARIES/MODULES_INFO_GET."""
         if not self.sock and not self.connect():
@@ -3185,6 +3248,7 @@ class RemoteTcpBackend:
             "active_fw_path": _cstr(fw_p),
             "active_fw_name": _cstr(fw_n),
             "active_lib_path": _cstr(lib_p),
+            "active_fw_version": _cstr(fw_v),
             "requested_version": sof_version,
             "available_versions": avail_list,
             "scanned_roots": [_cstr(fw_p), _cstr(lib_p)] if (_cstr(fw_p) or _cstr(lib_p)) else [],
@@ -4163,6 +4227,30 @@ class LocalCdevBackend(RemoteTcpBackend):
         lib_path = _read_text_file(os.path.join(dbg_root, "fw_profile/fw_lib_path"))
         return fw_path, fw_name, lib_path
 
+    def query_running_fw_version(self) -> str:
+        """Return currently loaded/running SOF firmware version on local device."""
+        if self.cdev_fd >= 0:
+            info_buf = bytearray(716)
+            try:
+                fcntl.ioctl(self.cdev_fd, SOF_IOC_GET_INFO, info_buf, True)
+                maj, min_v, mic, bld = struct.unpack_from("<HHHH", info_buf, 32)
+                if (maj, min_v, mic, bld) != (0, 0, 0, 0):
+                    return f"{maj}.{min_v}.{mic}.{bld}"
+            except OSError:
+                pass
+        if self._sys_reader is not None:
+            maj, min_v, mic, bld = self._sys_reader._read_fw_version()
+            if (maj, min_v, mic, bld) != (0, 0, 0, 0):
+                return f"{maj}.{min_v}.{mic}.{bld}"
+        dbg_root, _ = _discover_debugfs_sof()
+        if dbg_root:
+            r = SysfsDebugfsReader(self.hw)
+            r.debugfs_root = dbg_root
+            maj, min_v, mic, bld = r._read_fw_version()
+            if (maj, min_v, mic, bld) != (0, 0, 0, 0):
+                return f"{maj}.{min_v}.{mic}.{bld}"
+        return ""
+
     def query_dsp_modules(self, wake_dsp: bool = False) -> Dict[str, Any]:
         """Query local DSP-resident libraries and modules via /dev/sof-dsp0 ioctl."""
         if self._sys_reader is not None and self.cdev_fd < 0:
@@ -4230,7 +4318,7 @@ class LocalCdevBackend(RemoteTcpBackend):
             lib_path=lib_path,
             extra_dirs=extra_dirs,
             sof_version=sof_version,
-            include_all_versions=include_all_versions or bool(sof_version),
+            include_all_versions=include_all_versions,
         )
         inv["supported"] = True
         return inv

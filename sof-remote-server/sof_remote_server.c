@@ -2140,7 +2140,7 @@ static bool fs_version_matches(const char *actual, const char *filter)
 	if (!filter || !filter[0])
 		return true;
 	const char *f = (filter[0] == 'v' || filter[0] == 'V') ? filter + 1 : filter;
-	if (!f[0])
+	if (!f[0] || strcasecmp(f, "all") == 0)
 		return true;
 	size_t flen = strlen(f);
 	return strncmp(actual, f, flen) == 0 &&
@@ -2303,7 +2303,6 @@ static int handle_fs_modules_rpc(int sock, uint32_t req_id,
 		}
 
 		if ((req.flags & SOF_NET_FS_MOD_FL_ALL_VERSIONS) ||
-		    req.version_filter[0] ||
 		    (!active_fw_path[0] && !active_lib_path[0])) {
 			const char *ibases[2] = { "/lib/firmware/intel", "/vendor/firmware/intel" };
 			for (int b = 0; b < 2; b++) {
@@ -2336,6 +2335,25 @@ static int handle_fs_modules_rpc(int sock, uint32_t req_id,
 
 	char avail_vers[256] = "";
 	char active_fw_ver[32] = "";
+	{
+		FILE *vfp = fopen("/sys/kernel/debug/sof/fw_version", "r");
+		if (!vfp)
+			vfp = fopen("/d/sof/fw_version", "r");
+		if (vfp) {
+			unsigned int maj = 0, min_v = 0, mic = 0, bld = 0;
+			char vline[128];
+			while (fgets(vline, sizeof(vline), vfp)) {
+				if (sscanf(vline, "%u.%u.%u.%u", &maj, &min_v, &mic, &bld) >= 3 ||
+				    sscanf(vline, "version: %u.%u.%u.%u", &maj, &min_v, &mic, &bld) >= 3) {
+					if (maj || min_v || mic || bld)
+						snprintf(active_fw_ver, sizeof(active_fw_ver),
+							 "%u.%u.%u.%u", maj, min_v, mic, bld);
+					break;
+				}
+			}
+			fclose(vfp);
+		}
+	}
 
 	for (size_t fi = 0; fi < ctx->num_files; fi++) {
 		FILE *fp = fopen(ctx->files[fi].real_path, "rb");

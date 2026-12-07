@@ -326,6 +326,74 @@ class ModuleInventoryTest(unittest.TestCase):
             self.assertEqual(payload["modules"][0]["name"], "GAIN")
             self.assertEqual(payload["modules"][0]["location"], "FS-only")
 
+    def test_gather_defaults_to_running_fw_and_target_device(self):
+        class _FakeBackend:
+            def __init__(self, dsp_ok: bool):
+                self.dsp_ok = dsp_ok
+                self.fs_calls = []
+
+            def query_running_fw_version(self) -> str:
+                return "2.15.99.1"
+
+            def query_dsp_modules(self, wake_dsp: bool = False):
+                if not self.dsp_ok:
+                    return {
+                        "dsp_available": False,
+                        "dsp_status": "read-only mode",
+                        "libraries": [],
+                        "modules": [],
+                    }
+                u_gain = "61BCA9A8-18D0-4A18-8E7B-2639219804B7"
+                libs = [{"lib_id": 0, "name": "ADSPFW", "version": "2.15.99.1", "num_module_entries": 1}]
+                mods = backend.parse_ipc4_modules_info(
+                    struct.pack("<I", 1) + _pack_ame("GAIN", u_gain, runtime_header=struct.pack("<HH", 7, 0)),
+                    libs,
+                )
+                return {"dsp_available": True, "dsp_status": "ok", "libraries": libs, "modules": mods}
+
+            def query_fs_modules(self, sof_version="", extra_dirs=(), include_all_versions=False):
+                self.fs_calls.append((sof_version, tuple(extra_dirs), include_all_versions))
+                u_gain = "61BCA9A8-18D0-4A18-8E7B-2639219804B7"
+                all_mods = [
+                    {"name": "GAIN", "uuid": u_gain, "source": "builtin", "fw_version": "2.14.1.1", "library_name": "old.ri"},
+                    {"name": "GAIN", "uuid": u_gain, "source": "builtin", "fw_version": "2.15.99.1", "library_name": "new.ri"},
+                ]
+                kept = [m for m in all_mods if backend.match_fw_version_filter(m["fw_version"], sof_version)]
+                return {
+                    "supported": True,
+                    "active_fw_path": "intel/sof-ipc4/arl-s",
+                    "active_fw_name": "sof-arl-s.ri",
+                    "active_lib_path": "intel/sof-ipc4-lib/arl-s",
+                    "requested_version": sof_version,
+                    "available_versions": ["2.14.1.1", "2.15.99.1"],
+                    "files_count": 2,
+                    "modules": kept,
+                }
+
+        be_live = _FakeBackend(dsp_ok=True)
+        inv = backend.gather_module_inventory(be_live)
+        self.assertEqual(be_live.fs_calls[-1], ("2.15.99.1", (), False))
+        self.assertEqual(inv["running_fw_version"], "2.15.99.1")
+        self.assertEqual(inv["available_versions"], ["2.14.1.1", "2.15.99.1"])
+        self.assertEqual(len(inv["modules"]), 1)
+        self.assertEqual(inv["modules"][0]["fw_version"], "2.15.99.1")
+        self.assertEqual(inv["modules"][0]["location"], "FS+DSP")
+
+        # Read-only / FS-only still defaults to running FW version via query_running_fw_version
+        be_ro = _FakeBackend(dsp_ok=False)
+        inv_ro = backend.gather_module_inventory(be_ro, scope="fs")
+        self.assertEqual(be_ro.fs_calls[-1], ("2.15.99.1", (), False))
+        self.assertEqual([m["fw_version"] for m in inv_ro["modules"]], ["2.15.99.1"])
+
+        # Explicit "all" shows all versions on this target device without include_all_versions
+        inv_all = backend.gather_module_inventory(be_live, sof_version="all")
+        self.assertEqual(be_live.fs_calls[-1], ("all", (), False))
+        self.assertEqual({m["fw_version"] for m in inv_all["modules"]}, {"2.14.1.1", "2.15.99.1"})
+
+        # Explicit version stays target-scoped (include_all_versions=False)
+        backend.gather_module_inventory(be_live, sof_version="2.14")
+        self.assertEqual(be_live.fs_calls[-1], ("2.14", (), False))
+
 
 if __name__ == "__main__":
     unittest.main()
