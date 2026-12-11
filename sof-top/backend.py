@@ -4244,7 +4244,7 @@ class LocalCdevBackend(RemoteTcpBackend):
                 return f"{maj}.{min_v}.{mic}.{bld}"
         dbg_root, _ = _discover_debugfs_sof()
         if dbg_root:
-            r = SysfsDebugfsReader(self.hw)
+            r = _LocalSysfsDebugfsReader(debugfs_override=dbg_root)
             r.debugfs_root = dbg_root
             maj, min_v, mic, bld = r._read_fw_version()
             if (maj, min_v, mic, bld) != (0, 0, 0, 0):

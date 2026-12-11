@@ -394,6 +394,18 @@ class ModuleInventoryTest(unittest.TestCase):
         backend.gather_module_inventory(be_live, sof_version="2.14")
         self.assertEqual(be_live.fs_calls[-1], ("2.14", (), False))
 
+    def test_local_cdev_running_fw_version_debugfs_fallback(self):
+        with tempfile.TemporaryDirectory() as dbg:
+            with open(os.path.join(dbg, "fw_version"), "w", encoding="utf-8") as f:
+                f.write("2.15.99.1\n")
+            be = backend.LocalCdevBackend("/dev/sof-dsp0")
+            be.cdev_fd = -1
+            be._sys_reader = None
+            with mock.patch.object(
+                backend, "_discover_debugfs_sof", return_value=(dbg, False)
+            ):
+                self.assertEqual(be.query_running_fw_version(), "2.15.99.1")
+
 
 if __name__ == "__main__":
     unittest.main()
