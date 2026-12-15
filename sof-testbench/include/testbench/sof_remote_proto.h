@@ -433,6 +433,12 @@ struct sof_net_telem_snapshot {
 #define SOF_TEL_OFF_DAI_SEC		0x06C0U
 #define SOF_TEL_OFF_THD_SEC		0x07C0U
 
+/*
+ * The TEL2 sections below are the same as in SOF's sof/debug/telemetry/telemetry.h.
+ * Builds that include that header (the testbench) take its definitions, the
+ * standalone tools take these.
+ */
+#ifndef __SOF_TELEMETRY_H__
 enum sof_tel_section_id {
 	SOF_TEL_SEC_HOT_ZONE	= 1,
 	SOF_TEL_SEC_MEMORY	= 2,
@@ -650,6 +656,7 @@ struct sof_tel_thread_section {
 	struct sof_tel_thread_info threads[SOF_TEL_MAX_THREADS];
 	uint8_t  pad[32];
 } __attribute__((packed));
+#endif /* __SOF_TELEMETRY_H__ */
 
 /* Memory Window 3 ("PMW2") constants & structures (8,192 B window) */
 #define SOF_TEL_MW3_MAGIC		0x32574D50U /* "PMW2" */
