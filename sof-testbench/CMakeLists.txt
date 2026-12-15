@@ -107,6 +107,7 @@ target_include_directories(${testbench} PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/platform/library/include
 	${CMAKE_CURRENT_SOURCE_DIR}/arch/host/posix/include
 	${SOF_SRC_DIR}/src/audio
+	${SOF_SRC_DIR}/src/kernel/include
 )
 
 # Configuration time, make copy

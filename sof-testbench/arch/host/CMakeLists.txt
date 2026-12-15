@@ -8,7 +8,6 @@ include(CheckCCompilerFlag)
 if (NOT CONFIG_SOF_ZEPHYR_STRICT_HEADERS)
 target_include_directories(sof_public_headers INTERFACE
 	${CMAKE_CURRENT_SOURCE_DIR}/posix/include
-	${SOF_ROOT_SOURCE_DIRECTORY}/posix/include
 )
 endif()
 
@@ -30,6 +29,4 @@ if(CMAKE_C_COMPILER MATCHES "xt-|xtensa-")
 		-Wno-format)
 endif()
 
-if(NOT BUILD_UNIT_TESTS_HOST)
-	add_subdirectory(lib)
-endif()
+add_subdirectory(lib)

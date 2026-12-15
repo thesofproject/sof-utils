@@ -9,9 +9,11 @@
 #include <sof/audio/format.h>
 #include <sof/audio/ipc-config.h>
 #include <sof/audio/pipeline.h>
+#include <sof/audio/sink_api.h>
+#include <sof/audio/source_api.h>
 #include <sof/audio/stream.h>
 #include <sof/lib/dai.h>
-#include <sof/ipc/driver.h>
+#include <sof/kernel/ipc/driver.h>
 #include <ipc/stream.h>
 #include <rtos/init.h>
 #include <rtos/clk.h>
@@ -21,14 +23,15 @@
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
+#include <string.h>
+#include "testbench/remote_server.h"
 #include "testbench/utils.h"
 #include "testbench/file.h"
 #include "testbench/file_ipc4.h"
-#include "testbench/remote_server.h"
-#include "../../src/audio/copier/copier.h"
+#include "copier/copier.h"
 
 SOF_DEFINE_REG_UUID(file);
 DECLARE_TR_CTX(file_tr, SOF_UUID(file_uuid), LOG_LEVEL_INFO);
@@ -41,176 +44,158 @@ LOG_MODULE_REGISTER(file, CONFIG_SOF_LOG_LEVEL);
  * side to create sign extension.
  */
 
-static void mask_sink_s24(const struct audio_stream *sink, int samples)
+/* Size of the internal buffer used to sign extend s24_4le samples before a binary write */
+#define FILE_S24_BUF_SAMPLES 256
+
+static void mask_sink_s24(struct cir_buf_sink *sink, size_t samples)
 {
-	int32_t *snk = (int32_t *)sink->w_ptr;
+	int32_t *snk = sink->ptr;
 	size_t bytes = samples * sizeof(int32_t);
 	size_t bytes_snk;
-	int samples_avail;
-	int i;
+	size_t samples_avail;
+	size_t i;
 
 	while (bytes) {
-		bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
+		bytes_snk = cir_buf_bytes_without_wrap(snk, sink->buf_end);
 		samples_avail = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_snk));
 		for (i = 0; i < samples_avail; i++)
 			*snk++ &= 0x00ffffff;
 
 		bytes -= samples * sizeof(int32_t);
-		snk = audio_stream_wrap(sink, snk);
+		snk = cir_buf_wrap(snk, sink->buf_start, sink->buf_end);
 	}
 }
 
-static void sign_extend_source_s24(const struct audio_stream *source, int samples)
+static inline int32_t s24_sign_extend(int32_t sample)
 {
-	int32_t tmp;
-	int32_t *src = (int32_t *)source->r_ptr;
-	size_t bytes = samples * sizeof(int32_t);
-	size_t bytes_src;
-	int samples_avail;
-	int i;
-
-	while (bytes) {
-		bytes_src = audio_stream_bytes_without_wrap(source, src);
-		samples_avail = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_src));
-		for (i = 0; i < samples_avail; i++) {
-			tmp = *src << 8;
-			*src++ = tmp >> 8;
-		}
-
-		bytes -= samples * sizeof(int32_t);
-		src = audio_stream_wrap(source, src);
-	}
-}
-
-static int generate_tone_s32(struct file_comp_data *cd, const struct audio_stream *sink,
-			     int samples, uint32_t freq_hz, int fmt)
-{
-	int32_t *snk = (int32_t *)sink->w_ptr;
-	int nch = cd->fs.channels > 0 ? cd->fs.channels : 2;
-	int rate = cd->fs.rate > 0 ? cd->fs.rate : 48000;
-	double step = 2.0 * M_PI * (double)freq_hz / (double)rate;
-	double scale = (fmt == SOF_IPC_FRAME_S24_4LE) ? (16000.0 * 256.0) : (16000.0 * 65536.0);
-	size_t bytes = samples * sizeof(int32_t);
-	int copied = 0;
-
-	while (bytes >= nch * sizeof(int32_t)) {
-		size_t bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
-		int frames_avail = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_snk)) / nch;
-		int f, c;
-
-		if (frames_avail <= 0)
-			frames_avail = 1;
-		for (f = 0; f < frames_avail && bytes >= nch * sizeof(int32_t); f++) {
-			int32_t val = (int32_t)(scale * sin(cd->fs.tone_phase));
-
-			cd->fs.tone_phase += step;
-			if (cd->fs.tone_phase >= 2.0 * M_PI)
-				cd->fs.tone_phase -= 2.0 * M_PI;
-			for (c = 0; c < nch; c++) {
-				*snk = val;
-				snk = audio_stream_wrap(sink, snk + 1);
-				bytes -= sizeof(int32_t);
-				copied++;
-			}
-		}
-	}
-	return copied;
-}
-
-static int generate_tone_s16(struct file_comp_data *cd, const struct audio_stream *sink,
-			     int samples, uint32_t freq_hz)
-{
-	int16_t *snk = (int16_t *)sink->w_ptr;
-	int nch = cd->fs.channels > 0 ? cd->fs.channels : 2;
-	int rate = cd->fs.rate > 0 ? cd->fs.rate : 48000;
-	double step = 2.0 * M_PI * (double)freq_hz / (double)rate;
-	size_t bytes = samples * sizeof(int16_t);
-	int copied = 0;
-
-	while (bytes >= nch * sizeof(int16_t)) {
-		size_t bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
-		int frames_avail = FILE_BYTES_TO_S16_SAMPLES(MIN(bytes, bytes_snk)) / nch;
-		int f, c;
-
-		if (frames_avail <= 0)
-			frames_avail = 1;
-		for (f = 0; f < frames_avail && bytes >= nch * sizeof(int16_t); f++) {
-			int16_t val = (int16_t)(16000.0 * sin(cd->fs.tone_phase));
-
-			cd->fs.tone_phase += step;
-			if (cd->fs.tone_phase >= 2.0 * M_PI)
-				cd->fs.tone_phase -= 2.0 * M_PI;
-			for (c = 0; c < nch; c++) {
-				*snk = val;
-				snk = audio_stream_wrap(sink, snk + 1);
-				bytes -= sizeof(int16_t);
-				copied++;
-			}
-		}
-	}
-	return copied;
+	return (int32_t)((uint32_t)sample << 8) >> 8;
 }
 
 /*
  * Read 32-bit samples from binary file
  */
-static int read_binary_s32(struct file_comp_data *cd, const struct audio_stream *sink, int samples)
+/* Sine tone requested by a remote client, written instead of file samples */
+static size_t generate_tone_s32(struct file_comp_data *cd, struct cir_buf_sink *sink,
+				size_t samples, uint32_t freq_hz, int fmt)
 {
-	int32_t *snk = (int32_t *)sink->w_ptr;
+	int32_t *snk = sink->ptr;
+	int nch = cd->fs.channels > 0 ? cd->fs.channels : 2;
+	int rate = cd->fs.rate > 0 ? cd->fs.rate : 48000;
+	double step = 2.0 * M_PI * (double)freq_hz / (double)rate;
+	double scale = (fmt == SOF_IPC_FRAME_S24_4LE) ? (16000.0 * 256.0) : (16000.0 * 65536.0);
+	size_t copied = 0;
+	int c;
+
+	while (samples - copied >= (size_t)nch) {
+		int32_t val = (int32_t)(scale * sin(cd->fs.tone_phase));
+
+		cd->fs.tone_phase += step;
+		if (cd->fs.tone_phase >= 2.0 * M_PI)
+			cd->fs.tone_phase -= 2.0 * M_PI;
+		for (c = 0; c < nch; c++) {
+			*snk = val;
+			snk = cir_buf_wrap(snk + 1, sink->buf_start, sink->buf_end);
+			copied++;
+		}
+	}
+
+	return copied;
+}
+
+static size_t generate_tone_s16(struct file_comp_data *cd, struct cir_buf_sink *sink,
+				size_t samples, uint32_t freq_hz)
+{
+	int16_t *snk = sink->ptr;
+	int nch = cd->fs.channels > 0 ? cd->fs.channels : 2;
+	int rate = cd->fs.rate > 0 ? cd->fs.rate : 48000;
+	double step = 2.0 * M_PI * (double)freq_hz / (double)rate;
+	size_t copied = 0;
+	int c;
+
+	while (samples - copied >= (size_t)nch) {
+		int16_t val = (int16_t)(16000.0 * sin(cd->fs.tone_phase));
+
+		cd->fs.tone_phase += step;
+		if (cd->fs.tone_phase >= 2.0 * M_PI)
+			cd->fs.tone_phase -= 2.0 * M_PI;
+		for (c = 0; c < nch; c++) {
+			*snk = val;
+			snk = cir_buf_wrap(snk + 1, sink->buf_start, sink->buf_end);
+			copied++;
+		}
+	}
+
+	return copied;
+}
+
+static size_t read_binary_s32(struct file_comp_data *cd, struct cir_buf_sink *sink,
+			      size_t samples)
+{
+	int32_t *snk = sink->ptr;
 	size_t samples_avail;
 	size_t bytes_snk;
 	size_t bytes = samples * sizeof(int32_t);
-	int ret;
-	int samples_copied = 0;
-	uint32_t tone_freq = 0;
-
-	if (tb_remote_is_tone_active(&tone_freq))
-		return generate_tone_s32(cd, sink, samples, tone_freq, cd->frame_fmt);
+	size_t ret;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
+		bytes_snk = cir_buf_bytes_without_wrap(snk, sink->buf_end);
 		samples_avail = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_snk));
 		ret = fread(snk, sizeof(int32_t), samples_avail, cd->fs.rfh);
-		if (!ret) {
+		samples_copied += ret;
+		if (ret < samples_avail) {
 			cd->fs.reached_eof = 1;
 			return samples_copied;
 		}
-
-		samples_copied += ret;
+		
 		bytes -= ret * sizeof(int32_t);
-		snk = audio_stream_wrap(sink, snk + ret);
+		snk = cir_buf_wrap(snk + ret, sink->buf_start, sink->buf_end);
 	}
 
 	return samples_copied;
 }
 
 /*
- * Write 32-bit samples to binary file
+ * Write 32-bit samples to binary file. The 24-bit samples in 32-bit containers are sign
+ * extended in an internal buffer because the source data is read only.
  */
-static int write_binary_s32(struct file_comp_data *cd, const struct audio_stream *source,
-			    int samples)
+static size_t write_binary_s32(struct file_comp_data *cd, struct cir_buf_source *source,
+			       size_t samples, int fmt)
 {
-	int32_t *src = (int32_t *)source->r_ptr;
+	const int32_t *src = source->ptr;
+	const int32_t *out;
+	int32_t buf[FILE_S24_BUF_SAMPLES];
 	size_t samples_avail;
 	size_t bytes_src;
 	size_t bytes = samples * sizeof(int32_t);
-	int ret;
-	int samples_copied = 0;
-	int shift = (cd->frame_fmt == SOF_IPC_FRAME_S24_4LE) ? 8 : 16;
+	size_t ret;
+	size_t i;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_src = audio_stream_bytes_without_wrap(source, src);
+		bytes_src = cir_buf_bytes_without_wrap(src, source->buf_end);
 		samples_avail = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_src));
-		ret = fwrite(src, sizeof(int32_t), samples_avail, cd->fs.wfh);
-		if (ret == 0) {
+		out = src;
+		if (fmt == SOF_IPC_FRAME_S24_4LE) {
+			samples_avail = MIN(samples_avail, FILE_S24_BUF_SAMPLES);
+			memcpy(buf, src, samples_avail * sizeof(int32_t));
+			for (i = 0; i < samples_avail; i++)
+				buf[i] = s24_sign_extend(buf[i]);
+
+			out = buf;
+		}
+
+		ret = fwrite(out, sizeof(int32_t), samples_avail, cd->fs.wfh);
+		tb_remote_record_output_samples_s32(src, ret, cd->fs.channels, cd->fs.rate,
+						    fmt == SOF_IPC_FRAME_S24_4LE ? 8 : 16);
+		samples_copied += ret;
+		if (ret < samples_avail) {
 			cd->fs.write_failed = true;
 			return samples_copied;
 		}
-		tb_remote_record_output_samples_s32(src, ret, cd->fs.channels,
-						    cd->fs.rate, shift);
-		samples_copied += ret;
+
 		bytes -= ret * sizeof(int32_t);
-		src = audio_stream_wrap(source, src + ret);
+		src = source_cir_buf_wrap(src + ret, source->buf_start, source->buf_end);
 	}
 
 	return samples_copied;
@@ -219,17 +204,17 @@ static int write_binary_s32(struct file_comp_data *cd, const struct audio_stream
 /*
  * Read 32-bit samples from text file
  */
-static int read_text_s32(struct file_comp_data *cd, const struct audio_stream *sink, int samples)
+static size_t read_text_s32(struct file_comp_data *cd, struct cir_buf_sink *sink, size_t samples)
 {
-	int32_t *snk = (int32_t *)sink->w_ptr;
+	int32_t *snk = sink->ptr;
 	size_t bytes = samples * sizeof(int32_t);
 	size_t bytes_snk;
 	int ret;
-	int i;
-	int samples_copied = 0;
+	size_t i;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
+		bytes_snk = cir_buf_bytes_without_wrap(snk, sink->buf_end);
 		samples = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_snk));
 		for (i = 0; i < samples; i++) {
 			ret = fscanf(cd->fs.rfh, "%d", snk++);
@@ -240,7 +225,7 @@ static int read_text_s32(struct file_comp_data *cd, const struct audio_stream *s
 			samples_copied++;
 			bytes -= sizeof(int32_t);
 		}
-		snk = audio_stream_wrap(sink, snk);
+		snk = cir_buf_wrap(snk, sink->buf_start, sink->buf_end);
 	}
 
 	return samples_copied;
@@ -249,20 +234,26 @@ static int read_text_s32(struct file_comp_data *cd, const struct audio_stream *s
 /*
  * Write 32-bit samples to text file
  */
-static int write_text_s32(struct file_comp_data *cd, const struct audio_stream *source, int samples)
+static size_t write_text_s32(struct file_comp_data *cd, struct cir_buf_source *source,
+			     size_t samples, int fmt)
 {
-	int32_t *src = (int32_t *)source->r_ptr;
+	const int32_t *src = source->ptr;
 	size_t bytes = samples * sizeof(int32_t);
 	size_t bytes_src;
+	int32_t sample;
 	int ret;
-	int i;
-	int samples_copied = 0;
+	size_t i;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_src = audio_stream_bytes_without_wrap(source, src);
+		bytes_src = cir_buf_bytes_without_wrap(src, source->buf_end);
 		samples = FILE_BYTES_TO_S32_SAMPLES(MIN(bytes, bytes_src));
 		for (i = 0; i < samples; i++) {
-			ret = fprintf(cd->fs.wfh, "%d\n", *src++);
+			sample = *src++;
+			if (fmt == SOF_IPC_FRAME_S24_4LE)
+				sample = s24_sign_extend(sample);
+
+			ret = fprintf(cd->fs.wfh, "%d\n", sample);
 			if (ret < 1) {
 				cd->fs.write_failed = true;
 				return samples_copied;
@@ -270,91 +261,90 @@ static int write_text_s32(struct file_comp_data *cd, const struct audio_stream *
 			samples_copied++;
 			bytes -= sizeof(int32_t);
 		}
-		src = audio_stream_wrap(source, src);
+		src = source_cir_buf_wrap(src, source->buf_start, source->buf_end);
 	}
 
 	return samples_copied;
 }
 
-static int read_samples_s32(struct file_comp_data *cd, const struct audio_stream *sink,
-			    int samples, int fmt)
+static int read_samples_s32(struct file_comp_data *cd, struct cir_buf_sink *sink, size_t *samples,
+			    int fmt)
 {
-	int n_samples = 0;
+	uint32_t tone_freq = 0;
+
+	if (tb_remote_is_tone_active(&tone_freq)) {
+		*samples = generate_tone_s32(cd, sink, *samples, tone_freq, fmt);
+		return 0;
+	}
 
 	switch (cd->fs.f_format) {
 	case FILE_RAW:
 		/* raw input file */
-		n_samples = read_binary_s32(cd, sink, samples);
+		*samples = read_binary_s32(cd, sink, *samples);
 		break;
 	case FILE_TEXT:
 		/* text input file */
-		n_samples = read_text_s32(cd, sink, samples);
+		*samples = read_text_s32(cd, sink, *samples);
 		break;
 	default:
+		*samples = 0;
 		return -EINVAL;
 	}
 
 	if (fmt == SOF_IPC_FRAME_S24_4LE)
-		mask_sink_s24(sink, samples);
+		mask_sink_s24(sink, *samples);
 
-	return n_samples;
+	return 0;
 }
 
 /*
  * Write 32-bit samples to file
  */
-static int write_samples_s32(struct file_comp_data *cd, struct audio_stream *source, int samples,
-			     int fmt)
+static int write_samples_s32(struct file_comp_data *cd, struct cir_buf_source *source,
+			     size_t *samples, int fmt)
 {
-	int samples_written;
-
-	if (fmt == SOF_IPC_FRAME_S24_4LE)
-		sign_extend_source_s24(source, samples);
-
 	switch (cd->fs.f_format) {
 	case FILE_RAW:
 		/* raw input file */
-		samples_written = write_binary_s32(cd, source, samples);
+		*samples = write_binary_s32(cd, source, *samples, fmt);
 		break;
 	case FILE_TEXT:
 		/* text input file */
-		samples_written = write_text_s32(cd, source, samples);
+		*samples = write_text_s32(cd, source, *samples, fmt);
 		break;
 	default:
+		*samples = 0;
 		return -EINVAL;
 	}
 
-	return samples_written;
+	return 0;
 }
 
 /*
  * Read 16-bit samples from binary file
  */
-static int read_binary_s16(struct file_comp_data *cd, const struct audio_stream *sink, int samples)
+static size_t read_binary_s16(struct file_comp_data *cd, struct cir_buf_sink *sink,
+			      size_t samples)
 {
-	int16_t *snk = (int16_t *)sink->w_ptr;
+	int16_t *snk = sink->ptr;
 	size_t samples_avail;
 	size_t bytes_snk;
 	size_t bytes = samples * sizeof(int16_t);
-	int ret;
-	int samples_copied = 0;
-	uint32_t tone_freq = 0;
-
-	if (tb_remote_is_tone_active(&tone_freq))
-		return generate_tone_s16(cd, sink, samples, tone_freq);
+	size_t ret;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
+		bytes_snk = cir_buf_bytes_without_wrap(snk, sink->buf_end);
 		samples_avail = FILE_BYTES_TO_S16_SAMPLES(MIN(bytes, bytes_snk));
 		ret = fread(snk, sizeof(int16_t), samples_avail, cd->fs.rfh);
-		if (!ret) {
+		samples_copied += ret;
+		if (ret < samples_avail) {
 			cd->fs.reached_eof = 1;
 			return samples_copied;
 		}
 
-		samples_copied += ret;
 		bytes -= ret * sizeof(int16_t);
-		snk = audio_stream_wrap(sink, snk + ret);
+		snk = cir_buf_wrap(snk + ret, sink->buf_start, sink->buf_end);
 	}
 
 	return samples_copied;
@@ -363,29 +353,29 @@ static int read_binary_s16(struct file_comp_data *cd, const struct audio_stream 
 /*
  * Write 16-bit samples to binary file
  */
-static int write_binary_s16(struct file_comp_data *cd, const struct audio_stream *source,
-			    int samples)
+static size_t write_binary_s16(struct file_comp_data *cd, struct cir_buf_source *source,
+			       size_t samples)
 {
-	int16_t *src = (int16_t *)source->r_ptr;
+	const int16_t *src = source->ptr;
 	size_t samples_avail;
 	size_t bytes_src;
 	size_t bytes = samples * sizeof(int16_t);
-	int ret;
-	int samples_copied = 0;
+	size_t ret;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_src = audio_stream_bytes_without_wrap(source, src);
+		bytes_src = cir_buf_bytes_without_wrap(src, source->buf_end);
 		samples_avail = FILE_BYTES_TO_S16_SAMPLES(MIN(bytes, bytes_src));
 		ret = fwrite(src, sizeof(int16_t), samples_avail, cd->fs.wfh);
+		tb_remote_record_output_samples_s16(src, ret, cd->fs.channels, cd->fs.rate);
 		if (!ret) {
 			cd->fs.write_failed = true;
 			return samples_copied;
 		}
-		tb_remote_record_output_samples_s16(src, ret, cd->fs.channels, cd->fs.rate);
 
 		samples_copied += ret;
 		bytes -= ret * sizeof(int16_t);
-		src = audio_stream_wrap(source, src + ret);
+		src = source_cir_buf_wrap(src + ret, source->buf_start, source->buf_end);
 	}
 
 	return samples_copied;
@@ -394,17 +384,17 @@ static int write_binary_s16(struct file_comp_data *cd, const struct audio_stream
 /*
  * Read 16-bit samples from text file
  */
-static int read_text_s16(struct file_comp_data *cd, const struct audio_stream *sink, int samples)
+static size_t read_text_s16(struct file_comp_data *cd, struct cir_buf_sink *sink, size_t samples)
 {
-	int16_t *snk = (int16_t *)sink->w_ptr;
+	int16_t *snk = sink->ptr;
 	size_t bytes = samples * sizeof(int16_t);
 	size_t bytes_snk;
 	int ret;
-	int i;
-	int samples_copied = 0;
+	size_t i;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_snk = audio_stream_bytes_without_wrap(sink, snk);
+		bytes_snk = cir_buf_bytes_without_wrap(snk, sink->buf_end);
 		samples = FILE_BYTES_TO_S16_SAMPLES(MIN(bytes, bytes_snk));
 		for (i = 0; i < samples; i++) {
 			ret = fscanf(cd->fs.rfh, "%hd", snk++);
@@ -415,7 +405,7 @@ static int read_text_s16(struct file_comp_data *cd, const struct audio_stream *s
 			samples_copied++;
 			bytes -= sizeof(int16_t);
 		}
-		snk = audio_stream_wrap(sink, snk);
+		snk = cir_buf_wrap(snk, sink->buf_start, sink->buf_end);
 	}
 
 	return samples_copied;
@@ -424,17 +414,18 @@ static int read_text_s16(struct file_comp_data *cd, const struct audio_stream *s
 /*
  * Write 16-bit samples to text file
  */
-static int write_text_s16(struct file_comp_data *cd, const struct audio_stream *source, int samples)
+static size_t write_text_s16(struct file_comp_data *cd, struct cir_buf_source *source,
+			     size_t samples)
 {
-	int16_t *src = (int16_t *)source->r_ptr;
+	const int16_t *src = source->ptr;
 	size_t bytes = samples * sizeof(int16_t);
 	size_t bytes_src;
 	int ret;
-	int i;
-	int samples_copied = 0;
+	size_t i;
+	size_t samples_copied = 0;
 
 	while (bytes) {
-		bytes_src = audio_stream_bytes_without_wrap(source, src);
+		bytes_src = cir_buf_bytes_without_wrap(src, source->buf_end);
 		samples = FILE_BYTES_TO_S16_SAMPLES(MIN(bytes, bytes_src));
 		for (i = 0; i < samples; i++) {
 			ret = fprintf(cd->fs.wfh, "%hd\n", *src++);
@@ -445,156 +436,165 @@ static int write_text_s16(struct file_comp_data *cd, const struct audio_stream *
 			samples_copied++;
 			bytes -= sizeof(int16_t);
 		}
-		src = audio_stream_wrap(source, src);
+		src = source_cir_buf_wrap(src, source->buf_start, source->buf_end);
 	}
 
 	return samples_copied;
 }
 
-static int read_samples_s16(struct file_comp_data *cd, const struct audio_stream *sink, int samples)
+static int read_samples_s16(struct file_comp_data *cd, struct cir_buf_sink *sink, size_t *samples)
 {
-	int n_samples = 0;
+	uint32_t tone_freq = 0;
+
+	if (tb_remote_is_tone_active(&tone_freq)) {
+		*samples = generate_tone_s16(cd, sink, *samples, tone_freq);
+		return 0;
+	}
 
 	switch (cd->fs.f_format) {
 	case FILE_RAW:
 		/* raw input file */
-		n_samples = read_binary_s16(cd, sink, samples);
+		*samples = read_binary_s16(cd, sink, *samples);
 		break;
 	case FILE_TEXT:
 		/* text input file */
-		n_samples = read_text_s16(cd, sink, samples);
+		*samples = read_text_s16(cd, sink, *samples);
 		break;
 	default:
+		*samples = 0;
 		return -EINVAL;
 	}
 
-	return n_samples;
+	return 0;
 }
 
 /*
  * Write 16-bit samples to file
  */
-static int write_samples_s16(struct file_comp_data *cd, struct audio_stream *source, int samples)
+static int write_samples_s16(struct file_comp_data *cd, struct cir_buf_source *source,
+			     size_t *samples)
 {
-	int samples_written;
-
 	switch (cd->fs.f_format) {
 	case FILE_RAW:
 		/* raw input file */
-		samples_written = write_binary_s16(cd, source, samples);
+		*samples = write_binary_s16(cd, source, *samples);
 		break;
 	case FILE_TEXT:
 		/* text input file */
-		samples_written = write_text_s16(cd, source, samples);
+		*samples = write_text_s16(cd, source, *samples);
 		break;
 	default:
+		*samples = 0;
 		return -EINVAL;
 	}
 
-	return samples_written;
+	return 0;
 }
 
 /* Default file copy function, just return error if called */
-static int file_default(struct file_comp_data *cd, struct audio_stream *sink,
-			struct audio_stream *source, uint32_t frames)
+static int file_default(struct file_comp_data *cd, struct cir_buf_sink *sink,
+			struct cir_buf_source *source, size_t *samples)
 {
 	return -EINVAL;
 }
 
 /* function for processing 32-bit samples */
-static int file_s32(struct file_comp_data *cd, struct audio_stream *sink,
-		    struct audio_stream *source, uint32_t frames)
+static int file_s32(struct file_comp_data *cd, struct cir_buf_sink *sink,
+		    struct cir_buf_source *source, size_t *samples)
 {
-	int nch;
-	int n_samples = 0;
+	int ret;
 
 	switch (cd->fs.mode) {
 	case FILE_READ:
 		/* read samples */
-		nch = audio_stream_get_channels(sink);
-		n_samples = read_samples_s32(cd, sink, frames * nch, SOF_IPC_FRAME_S32_LE);
+		ret = read_samples_s32(cd, sink, samples, SOF_IPC_FRAME_S32_LE);
 		break;
 	case FILE_WRITE:
 		/* write samples */
-		nch = audio_stream_get_channels(source);
-		n_samples = write_samples_s32(cd, source, frames * nch, SOF_IPC_FRAME_S32_LE);
+		ret = write_samples_s32(cd, source, samples, SOF_IPC_FRAME_S32_LE);
 		break;
 	default:
 		/* TODO: duplex mode */
 		fprintf(stderr, "Error: Unknown file mode %d\n", cd->fs.mode);
+		*samples = 0;
 		return -EINVAL;
 	}
 
+	if (ret)
+		return ret;
+
 	/* update sample counter and check if we have a sample limit */
-	cd->fs.n += n_samples;
+	cd->fs.n += *samples;
 	if (cd->max_samples && cd->fs.n >= cd->max_samples)
 		cd->fs.reached_eof = 1;
 
-	return n_samples;
+	return 0;
 }
 
 /* function for processing 16-bit samples */
-static int file_s16(struct file_comp_data *cd, struct audio_stream *sink,
-		    struct audio_stream *source, uint32_t frames)
+static int file_s16(struct file_comp_data *cd, struct cir_buf_sink *sink,
+		    struct cir_buf_source *source, size_t *samples)
 {
-	int nch;
-	int n_samples;
+	int ret;
 
 	switch (cd->fs.mode) {
 	case FILE_READ:
 		/* read samples */
-		nch = audio_stream_get_channels(sink);
-		n_samples = read_samples_s16(cd, sink, frames * nch);
+		ret = read_samples_s16(cd, sink, samples);
 		break;
 	case FILE_WRITE:
 		/* write samples */
-		nch = audio_stream_get_channels(source);
-		n_samples = write_samples_s16(cd, source, frames * nch);
+		ret = write_samples_s16(cd, source, samples);
 		break;
 	default:
 		/* TODO: duplex mode */
 		fprintf(stderr, "Error: Unknown file mode %d\n", cd->fs.mode);
+		*samples = 0;
 		return -EINVAL;
 	}
 
+	if (ret)
+		return ret;
+
 	/* update sample counter and check if we have a sample limit */
-	cd->fs.n += n_samples;
+	cd->fs.n += *samples;
 	if (cd->max_samples && cd->fs.n >= cd->max_samples)
 		cd->fs.reached_eof = 1;
 
-	return n_samples;
+	return 0;
 }
 
 /* function for processing 24-bit samples */
-static int file_s24(struct file_comp_data *cd, struct audio_stream *sink,
-		    struct audio_stream *source, uint32_t frames)
+static int file_s24(struct file_comp_data *cd, struct cir_buf_sink *sink,
+		    struct cir_buf_source *source, size_t *samples)
 {
-	int nch;
-	int n_samples = 0;
+	int ret;
 
 	switch (cd->fs.mode) {
 	case FILE_READ:
 		/* read samples */
-		nch = audio_stream_get_channels(sink);
-		n_samples = read_samples_s32(cd, sink, frames * nch, SOF_IPC_FRAME_S24_4LE);
+		ret = read_samples_s32(cd, sink, samples, SOF_IPC_FRAME_S24_4LE);
 		break;
 	case FILE_WRITE:
 		/* write samples */
-		nch = audio_stream_get_channels(source);
-		n_samples = write_samples_s32(cd, source, frames * nch, SOF_IPC_FRAME_S24_4LE);
+		ret = write_samples_s32(cd, source, samples, SOF_IPC_FRAME_S24_4LE);
 		break;
 	default:
 		/* TODO: duplex mode */
 		fprintf(stderr, "Error: Unknown file mode %d\n", cd->fs.mode);
+		*samples = 0;
 		return -EINVAL;
 	}
 
+	if (ret)
+		return ret;
+
 	/* update sample counter and check if we have a sample limit */
-	cd->fs.n += n_samples;
+	cd->fs.n += *samples;
 	if (cd->max_samples && cd->fs.n >= cd->max_samples)
 		cd->fs.reached_eof = 1;
 
-	return n_samples;
+	return 0;
 }
 
 static enum file_format get_file_format(char *filename)
@@ -803,9 +803,9 @@ static int file_free(struct processing_module *mod)
 
 	tb_debug_print("file_free()\n");
 
-	if (cd->fs.mode == FILE_READ)
+	if (cd->fs.rfh)
 		fclose(cd->fs.rfh);
-	else
+	if (cd->fs.wfh)
 		fclose(cd->fs.wfh);
 
 	file_free_dai_data(mod);
@@ -819,95 +819,106 @@ static int file_free(struct processing_module *mod)
  * copy and process stream samples
  * returns the number of bytes copied
  */
-static int file_process(struct processing_module *mod,
-			struct input_stream_buffer *input_buffers, int num_input_buffers,
-			struct output_stream_buffer *output_buffers, int num_output_buffers)
+/* Copy bytes from the start of a circular sink buffer to another sink */
+static void file_copy_to_sink(const struct cir_buf_sink *from, struct sof_sink *to, size_t bytes)
 {
-	struct comp_dev *dev = mod->dev;
+	const uint8_t *src = from->ptr;
+	struct cir_buf_sink dst;
+	size_t buf_size;
+	size_t chunk;
+
+	if (!bytes || sink_get_buffer(to, bytes, &dst.ptr, &dst.buf_start, &buf_size))
+		return;
+
+	dst.buf_end = (uint8_t *)dst.buf_start + buf_size;
+	for (chunk = bytes; chunk; ) {
+		size_t n = MIN(chunk, MIN(cir_buf_bytes_without_wrap(src, from->buf_end),
+					  cir_buf_bytes_without_wrap(dst.ptr, dst.buf_end)));
+
+		memcpy(dst.ptr, src, n);
+		chunk -= n;
+		src = cir_buf_wrap(src + n, from->buf_start, from->buf_end);
+		dst.ptr = cir_buf_wrap((uint8_t *)dst.ptr + n, dst.buf_start, dst.buf_end);
+	}
+
+	sink_commit_buffer(to, bytes);
+}
+
+static int file_process(struct processing_module *mod,
+			struct sof_source **sources, int num_of_sources,
+			struct sof_sink **sinks, int num_of_sinks)
+{
 	struct file_comp_data *cd = get_file_comp_data(module_get_private_data(mod));
-	struct audio_stream *source;
-	struct audio_stream *sink;
-	struct comp_buffer *buffer;
-	uint32_t frames;
+	struct cir_buf_source source_buf;
+	struct cir_buf_sink sink_buf;
+	struct sof_source *source;
+	struct sof_sink *sink;
+	size_t buf_size;
+	size_t frames;
+	size_t samples = 0;
+	size_t bytes;
 	uint64_t cycles0, cycles1;
-	int samples = 0;
 	int ret = 0;
+	int i;
 
 	if (cd->fs.reached_eof) {
 		uint32_t tone_freq = 0;
 
-		if (tb_remote_is_tone_active(&tone_freq)) {
-			cd->fs.reached_eof = false;
-			cd->fs.copy_timeout = false;
-			cd->copies_timeout_count = 0;
-		} else {
+		/* a remote tone keeps the source running after the end of the file */
+		if (!tb_remote_is_tone_active(&tone_freq))
 			return 0;
-		}
+
+		cd->fs.reached_eof = false;
+		cd->fs.copy_timeout = false;
+		cd->copies_timeout_count = 0;
 	}
 
-	/* Note: a SOF_COMP_DAI does not have input_buffers and output buffers set */
+	/* Note: a SOF_COMP_DAI does not have sources and sinks of the unused direction set */
 	tb_getcycles(&cycles0);
 	switch (cd->fs.mode) {
 	case FILE_READ:
-	{
-		struct comp_buffer *next_buf;
-		void *first_wptr;
-		size_t bytes_produced;
-
-		/* read PCM samples from file into first consumer buffer */
-		buffer = comp_dev_get_first_data_consumer(dev);
-		comp_dev_for_each_consumer(dev, next_buf)
-			comp_buffer_shared_lock(next_buf);
-		sink = &buffer->stream;
-		frames = audio_stream_get_free_frames(sink);
+		/* read PCM samples from file, as many as every sink has room for */
+		sink = sinks[0];
+		frames = sink_get_free_frames(sink);
 		frames = MIN(frames, cd->max_frames);
-		comp_dev_for_each_consumer(dev, next_buf) {
-			if (next_buf == buffer)
-				continue;
-			frames = MIN(frames, audio_stream_get_free_frames(&next_buf->stream));
-		}
-		first_wptr = sink->w_ptr;
-		samples = cd->file_func(cd, sink, NULL, frames);
-		bytes_produced = audio_stream_sample_bytes(sink) * samples;
+		for (i = 1; i < num_of_sinks; i++)
+			frames = MIN(frames, sink_get_free_frames(sinks[i]));
+		ret = sink_get_buffer(sink, frames * sink_get_frame_bytes(sink), &sink_buf.ptr,
+				      &sink_buf.buf_start, &buf_size);
+		if (ret)
+			return ret;
 
-		/* replicate samples to any additional consumer buffers */
-		comp_dev_for_each_consumer(dev, next_buf) {
-			struct audio_stream *nsink = &next_buf->stream;
-			uint8_t *src_ptr = first_wptr;
-			uint8_t *dst_ptr = nsink->w_ptr;
-			size_t rem = bytes_produced;
+		sink_buf.buf_end = (char *)sink_buf.buf_start + buf_size;
+		samples = frames * sink_get_channels(sink);
+		ret = cd->file_func(cd, &sink_buf, NULL, &samples);
+		if (ret)
+			samples = 0;
 
-			if (next_buf == buffer)
-				continue;
+		bytes = samples * get_sample_bytes(sink_get_frm_fmt(sink));
+		/* copy the same samples to the other sinks */
+		for (i = 1; i < num_of_sinks; i++)
+			file_copy_to_sink(&sink_buf, sinks[i], bytes);
 
-			while (rem > 0) {
-				size_t src_chunk = audio_stream_bytes_without_wrap(sink, src_ptr);
-				size_t dst_chunk = audio_stream_bytes_without_wrap(nsink, dst_ptr);
-				size_t chunk = MIN(rem, MIN(src_chunk, dst_chunk));
-
-				memcpy(dst_ptr, src_ptr, chunk);
-				rem -= chunk;
-				src_ptr = audio_stream_wrap(sink, src_ptr + chunk);
-				dst_ptr = audio_stream_wrap(nsink, dst_ptr + chunk);
-			}
-			comp_update_buffer_produce(next_buf, bytes_produced);
-		}
-		comp_update_buffer_produce(buffer, bytes_produced);
-		comp_dev_for_each_consumer(dev, next_buf)
-			comp_buffer_shared_unlock(next_buf);
+		sink_commit_buffer(sink, bytes);
 		break;
-	}
 	case FILE_WRITE:
 		/* write PCM samples into file */
-		buffer = comp_dev_get_first_data_producer(dev);
-		comp_buffer_shared_lock(buffer);
-		source = &buffer->stream;
-		frames = audio_stream_get_avail_frames(source);
+		source = sources[0];
+		frames = source_get_data_frames_available(source);
 		frames = MIN(frames, cd->max_frames);
-		samples = cd->file_func(cd, NULL, source, frames);
-		comp_update_buffer_consume(buffer, audio_stream_sample_bytes(source) * samples);
-		comp_buffer_shared_unlock(buffer);
-		if (samples > 0 && cd->fs.wfh)
+		ret = source_get_data(source, frames * source_get_frame_bytes(source),
+				      &source_buf.ptr, &source_buf.buf_start, &buf_size);
+		if (ret)
+			return ret;
+
+		source_buf.buf_end = (const char *)source_buf.buf_start + buf_size;
+		samples = frames * source_get_channels(source);
+		ret = cd->file_func(cd, NULL, &source_buf, &samples);
+		if (ret)
+			samples = 0;
+
+		source_release_data(source, samples * get_sample_bytes(source_get_frm_fmt(source)));
+		if (samples && cd->fs.wfh)
 			fflush(cd->fs.wfh);
 		break;
 	default:
@@ -942,24 +953,30 @@ static int file_prepare(struct processing_module *mod,
 			struct sof_source **sources, int num_of_sources,
 			struct sof_sink **sinks, int num_of_sinks)
 {
-	struct audio_stream *stream;
-	struct comp_buffer *buffer;
 	struct comp_dev *dev = mod->dev;
 	struct file_comp_data *cd = get_file_comp_data(module_get_private_data(mod));
+	enum sof_ipc_frame frm_fmt;
+	int i;
 
 	tb_debug_print("file_prepare()\n");
 
 	/* file component sink/source buffer period count */
 	cd->max_frames = dev->frames;
+
+	/*
+	 * Real copier/DAI components call ipc4_update_sink/source_format() to populate
+	 * valid_sample_fmt; the testbench file component is the host endpoint stub
+	 * so propagate cd->frame_fmt to the buffer's valid format too.
+	 */
 	switch (cd->fs.mode) {
 	case FILE_READ:
-		comp_dev_for_each_consumer(dev, buffer)
-			audio_stream_set_valid_fmt(&buffer->stream, cd->frame_fmt);
-		buffer = comp_dev_get_first_data_consumer(dev);
+		for (i = 0; i < num_of_sinks; i++)
+			sink_set_valid_fmt(sinks[i], cd->frame_fmt);
+		frm_fmt = sink_get_frm_fmt(sinks[0]);
 		break;
 	case FILE_WRITE:
-		buffer = comp_dev_get_first_data_producer(dev);
-		audio_stream_set_valid_fmt(&buffer->stream, cd->frame_fmt);
+		source_set_valid_fmt(sources[0], cd->frame_fmt);
+		frm_fmt = source_get_frm_fmt(sources[0]);
 		break;
 	default:
 		/* TODO: duplex mode */
@@ -968,9 +985,7 @@ static int file_prepare(struct processing_module *mod,
 	}
 
 	/* set file function */
-	stream = &buffer->stream;
-
-	switch (audio_stream_get_frm_fmt(stream)) {
+	switch (frm_fmt) {
 	case SOF_IPC_FRAME_S16_LE:
 		cd->file_func = file_s16;
 		break;
@@ -1002,13 +1017,13 @@ static int file_reset(struct processing_module *mod)
 	cd->fs.copy_count = 0;
 	cd->fs.cycles_count = 0;
 	cd->fs.tone_phase = 0.0;
+	/* rewind the input file, flush the output file */
 	if (cd->fs.mode == FILE_READ && cd->fs.fn) {
 		if (cd->fs.rfh)
 			fclose(cd->fs.rfh);
 		cd->fs.rfh = fopen(cd->fs.fn, "r");
-	} else if (cd->fs.mode == FILE_WRITE && cd->fs.fn) {
-		if (cd->fs.wfh)
-			fflush(cd->fs.wfh);
+	} else if (cd->fs.mode == FILE_WRITE && cd->fs.wfh) {
+		fflush(cd->fs.wfh);
 	}
 	return 0;
 }
@@ -1043,7 +1058,7 @@ static struct module_endpoint_ops file_endpoint_ops = {
 static const struct module_interface file_interface = {
 	.init = file_init,
 	.prepare = file_prepare,
-	.process_audio_stream = file_process,
+	.process = file_process,
 	.reset = file_reset,
 	.free = file_free,
 	.endpoint_ops = &file_endpoint_ops,

@@ -32,7 +32,11 @@ target_include_directories(sof_public_headers INTERFACE ${SOF_SRC_DIR}/src/inclu
 
 add_library(sof_options INTERFACE)
 target_link_libraries(sof_options INTERFACE sof_public_headers)
+# kernel-only headers (<sof/kernel/...>) of the SOF kernel code the host also builds
+target_include_directories(sof_options INTERFACE ${SOF_SRC_DIR}/src/kernel/include)
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
+# SOF calls the host_telem_*() hooks of this platform (platform/lib/telemetry_sched.h)
+target_compile_definitions(sof_options INTERFACE SOF_HOST_TELEMETRY=1)
 
 add_library(sof_static_libraries INTERFACE)
 
@@ -77,9 +81,10 @@ add_library(sof STATIC "")
 target_link_libraries(sof PRIVATE sof_options)
 target_link_libraries(sof PRIVATE sof_static_libraries)
 
-# Local host architecture & platform runtime in sof-utils/testbench/
+# Local host architecture, platform and drivers in sof-utils/sof-testbench/
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/arch/host" "${PROJECT_BINARY_DIR}/src/arch/host")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/platform/library" "${PROJECT_BINARY_DIR}/src/platform/library")
+add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/drivers/host" "${PROJECT_BINARY_DIR}/src/drivers/host")
 
 # Firmware modules, pipeline, buffers, IPC, and math from ${SOF_SRC_DIR}/src/
 add_subdirectory("${SOF_SRC_DIR}/src/ipc" "${PROJECT_BINARY_DIR}/src/ipc")
@@ -90,9 +95,8 @@ add_subdirectory("${SOF_SRC_DIR}/src/module" "${PROJECT_BINARY_DIR}/src/module")
 if(CONFIG_SAMPLES)
 	add_subdirectory("${SOF_SRC_DIR}/src/samples" "${PROJECT_BINARY_DIR}/src/samples")
 endif()
-add_subdirectory("${SOF_SRC_DIR}/src/drivers" "${PROJECT_BINARY_DIR}/src/drivers")
-if(CONFIG_TRACE)
-	add_subdirectory("${SOF_SRC_DIR}/src/trace" "${PROJECT_BINARY_DIR}/src/trace")
-endif()
+# SOF kernel code that is built for Zephyr and for the host
+add_subdirectory("${SOF_SRC_DIR}/src/kernel/ipc" "${PROJECT_BINARY_DIR}/src/kernel/ipc")
+add_subdirectory("${SOF_SRC_DIR}/src/kernel/lib" "${PROJECT_BINARY_DIR}/src/kernel/lib")
 
 sof_append_relative_path_definitions(sof)

@@ -28,7 +28,7 @@
 #include <sof/audio/component.h>
 #include <sof/audio/buffer.h>
 #include <sof/ipc/topology.h>
-#include <sof/ipc/driver.h>
+#include <sof/kernel/ipc/driver.h>
 #include <sof/lib/cpu.h>
 #include <sof/list.h>
 #include <platform/lib/ll_schedule.h>
@@ -1799,7 +1799,7 @@ static size_t format_remote_test_summary(struct testbench_prm *tp, long long del
 		for (j = 0; j < tp->input_file_num && off + 160 < out_cap; j++) {
 			if (tp->fr[j].pipeline_id == pid && tp->fr[j].state) {
 				off += snprintf(out_buf + off, out_cap - off,
-						"file read %d:pipeline %d: used file %s: %d samples %d copies\n",
+						"file read %d:pipeline %d: used file %s: %zu samples %zu copies\n",
 						tp->fr[j].id, pid, tp->fr[j].state->fn,
 						tp->fr[j].state->n, tp->fr[j].state->copy_count);
 			}
@@ -1807,7 +1807,7 @@ static size_t format_remote_test_summary(struct testbench_prm *tp, long long del
 		for (j = 0; j < tp->output_file_num && off + 160 < out_cap; j++) {
 			if (tp->fw[j].pipeline_id == pid && tp->fw[j].state) {
 				off += snprintf(out_buf + off, out_cap - off,
-						"file write %d:pipeline %d: used file %s: %d samples %d copies\n",
+						"file write %d:pipeline %d: used file %s: %zu samples %zu copies\n",
 						tp->fw[j].id, pid, tp->fw[j].state->fn,
 						tp->fw[j].state->n, tp->fw[j].state->copy_count);
 			}
@@ -3139,7 +3139,7 @@ static int execute_tb_shell_cmd(const char *cmd, char *out_buf, size_t out_cap)
 			for (int i = 0; i < g_tp->input_file_num && off + 128 < out_cap; i++) {
 				if (g_tp->fr[i].state)
 					off += snprintf(out_buf + off, out_cap - off,
-							"  IN [%d] pipe=%d file=%s samples=%d copies=%d\n",
+							"  IN [%d] pipe=%d file=%s samples=%zu copies=%zu\n",
 							i, g_tp->fr[i].pipeline_id,
 							g_tp->fr[i].state->fn,
 							g_tp->fr[i].state->n,
@@ -3148,7 +3148,7 @@ static int execute_tb_shell_cmd(const char *cmd, char *out_buf, size_t out_cap)
 			for (int i = 0; i < g_tp->output_file_num && off + 128 < out_cap; i++) {
 				if (g_tp->fw[i].state)
 					off += snprintf(out_buf + off, out_cap - off,
-							"  OUT[%d] pipe=%d file=%s samples=%d copies=%d\n",
+							"  OUT[%d] pipe=%d file=%s samples=%zu copies=%zu\n",
 							i, g_tp->fw[i].pipeline_id,
 							g_tp->fw[i].state->fn,
 							g_tp->fw[i].state->n,
