@@ -36,7 +36,9 @@ target_link_libraries(sof_options INTERFACE sof_public_headers)
 target_include_directories(sof_options INTERFACE ${SOF_SRC_DIR}/src/kernel/include)
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
 # SOF calls the host_telem_*() hooks of this platform (platform/lib/telemetry_sched.h)
-target_compile_definitions(sof_options INTERFACE SOF_HOST_TELEMETRY=1)
+if(NOT TESTBENCH_XTENSA_SIM)
+	target_compile_definitions(sof_options INTERFACE SOF_HOST_TELEMETRY=1)
+endif()
 
 add_library(sof_static_libraries INTERFACE)
 
@@ -62,7 +64,21 @@ set(VERSION_H_PATH ${GENERATED_DIRECTORY}/include/sof_versions.h)
 
 # Use sof-utils's local library_defconfig by default
 if(NOT INIT_CONFIG_found)
-	set(INIT_CONFIG "../arch/host/configs/library_defconfig" CACHE STRING "Initial .config file" FORCE)
+	if(TESTBENCH_XTENSA_SIM)
+		# The Xtensa simulator build is single threaded: simulate one core,
+		# which also keeps the per-core heaps inside the ISS memory limit.
+		file(READ "${SOF_UTILS_TESTBENCH_DIR}/arch/host/configs/library_defconfig" xt_defconfig)
+		string(REGEX REPLACE "CONFIG_(MP_MAX_NUM_CPUS|CORE_COUNT)=[0-9]+" "CONFIG_\\1=1"
+		       xt_defconfig "${xt_defconfig}")
+		file(WRITE "${PROJECT_BINARY_DIR}/library_xt_defconfig" "${xt_defconfig}")
+		# kconfig.cmake looks the file up relative to this directory
+		file(RELATIVE_PATH xt_defconfig_rel "${CMAKE_CURRENT_SOURCE_DIR}"
+		     "${PROJECT_BINARY_DIR}/library_xt_defconfig")
+		set(INIT_CONFIG "${xt_defconfig_rel}" CACHE STRING "Initial .config file" FORCE)
+	else()
+		set(INIT_CONFIG "../arch/host/configs/library_defconfig" CACHE STRING
+		    "Initial .config file" FORCE)
+	endif()
 endif()
 
 include("${SOF_SRC_DIR}/scripts/cmake/version.cmake")

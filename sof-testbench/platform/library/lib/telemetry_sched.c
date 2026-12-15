@@ -9,6 +9,11 @@
 #define _GNU_SOURCE
 #endif
 
+/* C library first: newlib declares bzero(), which SOF defines as a macro */
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
 #include <platform/lib/telemetry_sched.h>
 #include <sof/audio/component.h>
 #include <sof/audio/buffer.h>
@@ -20,9 +25,6 @@
 #include <sof/audio/pipeline.h>
 #include <sof/audio/module_adapter/module/generic.h>
 #include <rtos/alloc.h>
-#include <stdio.h>
-#include <string.h>
-#include <strings.h>
 
 #include <time.h>
 
