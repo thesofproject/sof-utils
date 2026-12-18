@@ -32,6 +32,16 @@ target_include_directories(sof_public_headers INTERFACE ${SOF_SRC_DIR}/src/inclu
 
 add_library(sof_options INTERFACE)
 target_link_libraries(sof_options INTERFACE sof_public_headers)
+
+# Since SOF moved the kernel mode code to src/kernel/, its headers are in
+# src/kernel/include. Older SOF trees have no src/kernel/.
+set(SOF_KERNEL_DIR "${SOF_SRC_DIR}/src/kernel")
+if(EXISTS "${SOF_KERNEL_DIR}/CMakeLists.txt")
+	set(SOF_HAS_KERNEL_DIR ON)
+	target_include_directories(sof_options INTERFACE ${SOF_KERNEL_DIR}/include)
+else()
+	set(SOF_HAS_KERNEL_DIR OFF)
+endif()
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
 
 add_library(sof_static_libraries INTERFACE)
@@ -62,7 +72,10 @@ if(NOT INIT_CONFIG_found)
 endif()
 
 include("${SOF_SRC_DIR}/scripts/cmake/version.cmake")
-include("${SOF_SRC_DIR}/scripts/cmake/kconfig.cmake")
+# Local copy of the SOF kconfig.cmake with the sof-utils root Kconfig that
+# adds the host multi-core and DP options
+set(SOF_KCONFIG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/Kconfig")
+include("${CMAKE_CURRENT_SOURCE_DIR}/sof_kconfig.cmake")
 read_kconfig_config(${DOT_CONFIG_PATH})
 
 set_property(DIRECTORY APPEND
@@ -90,9 +103,24 @@ add_subdirectory("${SOF_SRC_DIR}/src/module" "${PROJECT_BINARY_DIR}/src/module")
 if(CONFIG_SAMPLES)
 	add_subdirectory("${SOF_SRC_DIR}/src/samples" "${PROJECT_BINARY_DIR}/src/samples")
 endif()
-add_subdirectory("${SOF_SRC_DIR}/src/drivers" "${PROJECT_BINARY_DIR}/src/drivers")
-if(CONFIG_TRACE)
+if(SOF_HAS_KERNEL_DIR)
+	# The kernel mode parts built for the host, as src/kernel/CMakeLists.txt
+	# does without Zephyr. Its arch/ and platform/ are replaced by the local
+	# sof-utils host runtime above.
+	add_subdirectory("${SOF_KERNEL_DIR}/drivers" "${PROJECT_BINARY_DIR}/src/kernel/drivers")
+	add_subdirectory("${SOF_KERNEL_DIR}/ipc" "${PROJECT_BINARY_DIR}/src/kernel/ipc")
+	add_subdirectory("${SOF_KERNEL_DIR}/lib" "${PROJECT_BINARY_DIR}/src/kernel/lib")
+else()
+	add_subdirectory("${SOF_SRC_DIR}/src/drivers" "${PROJECT_BINARY_DIR}/src/drivers")
+endif()
+# The SOF DMA trace was removed from newer SOF trees
+if(CONFIG_TRACE AND EXISTS "${SOF_SRC_DIR}/src/trace/CMakeLists.txt")
 	add_subdirectory("${SOF_SRC_DIR}/src/trace" "${PROJECT_BINARY_DIR}/src/trace")
 endif()
+
+# ring_buffer.c of the DP scheduler defines ring_buffer_module_unbind() without
+# a prototype. SOF builds it only for Zephyr, without -Wmissing-prototypes.
+set_source_files_properties("${SOF_SRC_DIR}/src/audio/buffers/ring_buffer.c"
+	PROPERTIES COMPILE_OPTIONS "-Wno-error=missing-prototypes")
 
 sof_append_relative_path_definitions(sof)

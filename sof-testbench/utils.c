@@ -6,6 +6,7 @@
 #include <platform/lib/ll_schedule.h>
 #include <sof/audio/component.h>
 #include <sof/ipc/topology.h>
+#include <sof/lib/cpu.h>
 #include <sof/ipc/msg.h>
 #include <sof/ipc/notification_pool.h>
 #include <sof/schedule/schedule.h>
@@ -214,6 +215,13 @@ struct ipc_data {
 	struct ipc_data_host_buffer dh_buffer;
 };
 
+void tb_ipc_cmd(struct ipc_cmd_hdr *hdr)
+{
+	host_ipc_begin();
+	ipc_cmd(hdr);
+	host_ipc_end();
+}
+
 void tb_free(struct sof *sof)
 {
 	struct schedule_data *sch;
@@ -225,7 +233,7 @@ void tb_free(struct sof *sof)
 	free(*notify);
 
 	/* free all scheduler data */
-	schedule_free(0);
+	schedule_free();
 	schedulers = arch_schedulers_get();
 	list_for_item_safe(slist, _slist, &(*schedulers)->list) {
 		sch = container_of(slist, struct schedule_data, list);

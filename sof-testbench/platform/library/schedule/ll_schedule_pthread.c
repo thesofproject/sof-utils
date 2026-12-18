@@ -63,6 +63,35 @@ void host_cpu_set_id(int id)
 	host_current_core_id = id;
 }
 
+/*
+ * IPC is processed on the main thread for all simulated cores. An IPC starts
+ * on the primary core as in the firmware. Where the firmware moves the IPC to
+ * the core of a component, SOF checks cpu_is_me() for that core, and the main
+ * thread takes the core for the rest of the IPC. Outside an IPC every thread
+ * is treated as the given core as before.
+ */
+static __thread bool host_in_ipc;
+
+bool host_cpu_is_me(int id)
+{
+	if (host_in_ipc)
+		host_current_core_id = id;
+
+	return true;
+}
+
+void host_ipc_begin(void)
+{
+	host_in_ipc = true;
+	host_current_core_id = PLATFORM_PRIMARY_CORE_ID;
+}
+
+void host_ipc_end(void)
+{
+	host_in_ipc = false;
+	host_current_core_id = PLATFORM_PRIMARY_CORE_ID;
+}
+
 static void init_host_cpuset(void)
 {
 	if (host_cpuset_initialized)
@@ -246,7 +275,7 @@ static int schedule_ll_task(void *data, struct task *task, uint64_t start,
 }
 
 #if CONFIG_SOF_BOOT_TEST_STANDALONE || CONFIG_LIBRARY
-static void ll_scheduler_free(void *data, uint32_t flags)
+static void ll_scheduler_free(void *data)
 {
 	int c;
 
