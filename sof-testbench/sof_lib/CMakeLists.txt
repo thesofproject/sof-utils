@@ -32,8 +32,6 @@ target_include_directories(sof_public_headers INTERFACE ${SOF_SRC_DIR}/src/inclu
 
 add_library(sof_options INTERFACE)
 target_link_libraries(sof_options INTERFACE sof_public_headers)
-# kernel-only headers (<sof/kernel/...>) of the SOF kernel code the host also builds
-target_include_directories(sof_options INTERFACE ${SOF_SRC_DIR}/src/kernel/include)
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
 # SOF calls the host_telem_*() hooks of this platform (platform/lib/telemetry_sched.h)
 if(NOT TESTBENCH_XTENSA_SIM)
@@ -101,18 +99,14 @@ target_link_libraries(sof PRIVATE sof_static_libraries)
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/arch/host" "${PROJECT_BINARY_DIR}/src/arch/host")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/platform/library" "${PROJECT_BINARY_DIR}/src/platform/library")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/drivers/host" "${PROJECT_BINARY_DIR}/src/drivers/host")
+add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/runtime" "${PROJECT_BINARY_DIR}/src/runtime")
 
 # Firmware modules, pipeline, buffers, IPC, and math from ${SOF_SRC_DIR}/src/
-add_subdirectory("${SOF_SRC_DIR}/src/ipc" "${PROJECT_BINARY_DIR}/src/ipc")
-add_subdirectory("${SOF_SRC_DIR}/src/audio" "${PROJECT_BINARY_DIR}/src/audio")
-add_subdirectory("${SOF_SRC_DIR}/src/lib" "${PROJECT_BINARY_DIR}/src/lib")
+include("${CMAKE_CURRENT_LIST_DIR}/audio.cmake")
 add_subdirectory("${SOF_SRC_DIR}/src/math" "${PROJECT_BINARY_DIR}/src/math")
 add_subdirectory("${SOF_SRC_DIR}/src/module" "${PROJECT_BINARY_DIR}/src/module")
 if(CONFIG_SAMPLES)
 	add_subdirectory("${SOF_SRC_DIR}/src/samples" "${PROJECT_BINARY_DIR}/src/samples")
 endif()
-# SOF kernel code that is built for Zephyr and for the host
-add_subdirectory("${SOF_SRC_DIR}/src/kernel/ipc" "${PROJECT_BINARY_DIR}/src/kernel/ipc")
-add_subdirectory("${SOF_SRC_DIR}/src/kernel/lib" "${PROJECT_BINARY_DIR}/src/kernel/lib")
 
 sof_append_relative_path_definitions(sof)

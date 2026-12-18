@@ -77,7 +77,6 @@ target_include_directories(sof_tplg_parser PRIVATE ${SOF_SRC_DIR}/src/audio)
 target_include_directories(sof_tplg_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sof-testbench/arch/host/include)
 target_include_directories(sof_tplg_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sof-testbench/platform/library/include)
 target_include_directories(sof_tplg_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sof-testbench/arch/host/posix/include)
-target_include_directories(sof_tplg_parser PRIVATE ${SOF_SRC_DIR}/src/kernel/include)
 
 # Configuration time, make copy
 configure_file(${default_asoc_h} ${CMAKE_CURRENT_BINARY_DIR}/include/alsa/sound/asoc.h)

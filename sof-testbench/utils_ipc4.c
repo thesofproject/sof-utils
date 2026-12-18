@@ -6,7 +6,6 @@
 
 #include <sof/audio/module_adapter/module/generic.h>
 #include <sof/audio/component_ext.h>
-#include <sof/lib/notifier.h>
 #include <sof/audio/component_ext.h>
 #include <sof/schedule/edf_schedule.h>
 #include <sof/schedule/ll_schedule.h>
@@ -135,8 +134,6 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 	sys_comp_module_volume_interface_init();
 
 	/* other necessary initializations */
-	pipeline_posn_init(sof);
-	init_system_notify(sof);
 	tb_enable_trace(tp->trace_level);
 
 	/* init IPC */

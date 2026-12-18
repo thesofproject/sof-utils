@@ -33,7 +33,6 @@ struct sof;
 #define PLATFORM_HEAP_SYSTEM_SHARED	1
 #define PLATFORM_HEAP_RUNTIME_SHARED	1
 
-void platform_init_memmap(struct sof *sof);
 
 #define cache_to_uncache_init(address)	address
 

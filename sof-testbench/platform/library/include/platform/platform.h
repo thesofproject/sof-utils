@@ -6,8 +6,6 @@
  *         Keyon Jie <yang.jie@linux.intel.com>
  */
 
-#ifdef __SOF_PLATFORM_H__
-
 #ifndef __PLATFORM_PLATFORM_H__
 #define __PLATFORM_PLATFORM_H__
 
@@ -16,8 +14,7 @@
 #include <sof/lib/mailbox.h>
 #include <stdint.h>
 
-struct ipc_msg;
-struct timer;
+struct sof;
 
 /*! \def PLATFORM_DEFAULT_CLOCK
  *  \brief clock source for audio pipeline
@@ -40,15 +37,7 @@ struct timer;
  */
 static inline void platform_wait_for_interrupt(int level) {}
 
-
-static inline int ipc_platform_send_msg(const struct ipc_msg *msg) { return 0; }
-
-static inline void ipc_platform_send_msg_direct(const struct ipc_msg *msg) {}
+/* free the host IPC state and drop the messages that were never sent */
+void host_ipc_free(struct sof *sof);
 
 #endif /* __PLATFORM_PLATFORM_H__ */
-
-#else
-
-#error "This file shouldn't be included from outside of sof/kernel/platform.h"
-
-#endif /* __SOF_PLATFORM_H__ */

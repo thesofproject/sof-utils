@@ -2,5 +2,4 @@
 
 add_local_sources(sof
 	timer.c
-	ipc.c
 )

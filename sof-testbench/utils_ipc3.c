@@ -49,8 +49,6 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 	sys_comp_module_volume_interface_init();
 
 	/* other necessary initializations, todo: follow better SOF init */
-	pipeline_posn_init(sof);
-	init_system_notify(sof);
 	tb_enable_trace(tp->trace_level);
 
 	/* init IPC */
