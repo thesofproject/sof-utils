@@ -12,7 +12,6 @@
 #include <sof/schedule/ll_schedule_domain.h>
 #include <platform/lib/telemetry_sched.h>
 #include <sof/lib/cpu.h>
-#include <rtos/wait.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -110,7 +109,7 @@ static int schedule_ll_task(void *data, struct task *task, uint64_t start,
 }
 
 #if CONFIG_SOF_BOOT_TEST_STANDALONE || CONFIG_LIBRARY
-static void ll_scheduler_free(void *data, uint32_t flags)
+static void ll_scheduler_free(void *data)
 {
 	free(data);
 }

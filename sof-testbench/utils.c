@@ -7,9 +7,8 @@
 #include <sof/audio/component.h>
 #include <sof/ipc/topology.h>
 #include <sof/ipc/msg.h>
-#include <sof/ipc/notification_pool.h>
+#include <platform/platform.h>
 #include <sof/schedule/schedule.h>
-#include <sof/lib/notifier.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -142,7 +141,7 @@ void tb_show_file_stats(struct testbench_prm *tp, int pipeline_id)
 		dev = icd->cd;
 		mod = comp_mod(dev);
 		fcd = get_file_comp_data(module_get_private_data(mod));
-		printf("file %s: id %d: type %d: samples %d copies %d\n",
+		printf("file %s: id %d: type %d: samples %zu copies %zu\n",
 		       fcd->fs.fn, dev->ipc_config.id, dev->drv->type, fcd->fs.n,
 		       fcd->fs.copy_count);
 	}
@@ -158,7 +157,7 @@ void tb_show_file_stats(struct testbench_prm *tp, int pipeline_id)
 		dev = icd->cd;
 		mod = comp_mod(dev);
 		fcd = get_file_comp_data(module_get_private_data(mod));
-		printf("file %s: id %d: type %d: samples %d copies %d\n",
+		printf("file %s: id %d: type %d: samples %zu copies %zu\n",
 		       fcd->fs.fn, dev->ipc_config.id, dev->drv->type, fcd->fs.n,
 		       fcd->fs.copy_count);
 	}
@@ -210,22 +209,14 @@ bool tb_schedule_pipeline_check_state(struct testbench_prm *tp)
 	return !tb_remote_should_continue(tp, file_eof);
 }
 
-struct ipc_data {
-	struct ipc_data_host_buffer dh_buffer;
-};
-
 void tb_free(struct sof *sof)
 {
 	struct schedule_data *sch;
 	struct schedulers **schedulers;
 	struct list_item *slist, *_slist;
-	struct notify **notify = arch_notify_get();
-	struct ipc_data *iipc;
-
-	free(*notify);
 
 	/* free all scheduler data */
-	schedule_free(0);
+	schedule_free();
 	schedulers = arch_schedulers_get();
 	list_for_item_safe(slist, _slist, &(*schedulers)->list) {
 		sch = container_of(slist, struct schedule_data, list);
@@ -234,19 +225,7 @@ void tb_free(struct sof *sof)
 	}
 	free(*arch_schedulers_get());
 
-	/* Drain IPC message queue to free queued notifications */
-	while (!list_is_empty(&sof->ipc->msg_list))
-		ipc_send_queued_msg();
-
-	/* Free notification pool items */
-	ipc_notification_pool_free();
-
-	/* free IPC data */
-	iipc = sof->ipc->private;
-	free(sof->ipc->comp_data);
-	free(iipc->dh_buffer.page_table);
-	free(iipc);
-	free(sof->ipc);
+	host_ipc_free(sof);
 }
 
 /* print debug messages */

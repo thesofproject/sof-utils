@@ -7,6 +7,7 @@
 #define _TESTBENCH_TOPOLOGY_IPC4_H
 
 #include <module/ipc4/base-config.h>
+#include <platform/lib/mailbox.h>
 #include "testbench/utils.h"
 
 #define TB_IPC4_MAX_TPLG_OBJECT_SIZE	4096

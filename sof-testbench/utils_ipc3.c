@@ -6,7 +6,6 @@
 
 #include <sof/audio/component_ext.h>
 #include <sof/lib/notifier.h>
-#include <sof/schedule/edf_schedule.h>
 #include <sof/schedule/ll_schedule_domain.h>
 #include <platform/lib/ll_schedule.h>
 
@@ -49,8 +48,6 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 	sys_comp_module_volume_interface_init();
 
 	/* other necessary initializations, todo: follow better SOF init */
-	pipeline_posn_init(sof);
-	init_system_notify(sof);
 	tb_enable_trace(tp->trace_level);
 
 	/* init IPC */
@@ -61,15 +58,10 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 
 	/* init LL scheduler */
 	if (scheduler_init_ll(&domain) < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
+		fprintf(stderr, "error: ll scheduler init\n");
 		return -EINVAL;
 	}
 
-	/* init EDF scheduler */
-	if (scheduler_init_edf() < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
-		return -EINVAL;
-	}
 
 	tb_debug_print("ipc and scheduler initialized\n");
 
@@ -341,8 +333,7 @@ static int test_pipeline_params(struct testbench_prm *tp)
 	return 0;
 }
 
-static void tb_test_pipeline_set_test_limits(int pipeline_id, int max_copies,
-					     int max_samples)
+static void tb_test_pipeline_set_test_limits(int pipeline_id, size_t max_copies, size_t max_samples)
 {
 	struct list_item *clist;
 	struct ipc_comp_dev *icd = NULL;

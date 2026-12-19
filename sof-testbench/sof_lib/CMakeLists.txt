@@ -33,6 +33,10 @@ target_include_directories(sof_public_headers INTERFACE ${SOF_SRC_DIR}/src/inclu
 add_library(sof_options INTERFACE)
 target_link_libraries(sof_options INTERFACE sof_public_headers)
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
+# SOF calls the host_telem_*() hooks of this platform (platform/lib/telemetry_sched.h)
+if(NOT TESTBENCH_XTENSA_SIM)
+	target_compile_definitions(sof_options INTERFACE SOF_HOST_TELEMETRY=1)
+endif()
 
 add_library(sof_static_libraries INTERFACE)
 
@@ -58,7 +62,21 @@ set(VERSION_H_PATH ${GENERATED_DIRECTORY}/include/sof_versions.h)
 
 # Use sof-utils's local library_defconfig by default
 if(NOT INIT_CONFIG_found)
-	set(INIT_CONFIG "../arch/host/configs/library_defconfig" CACHE STRING "Initial .config file" FORCE)
+	if(TESTBENCH_XTENSA_SIM)
+		# The Xtensa simulator build is single threaded: simulate one core,
+		# which also keeps the per-core heaps inside the ISS memory limit.
+		file(READ "${SOF_UTILS_TESTBENCH_DIR}/arch/host/configs/library_defconfig" xt_defconfig)
+		string(REGEX REPLACE "CONFIG_(MP_MAX_NUM_CPUS|CORE_COUNT)=[0-9]+" "CONFIG_\\1=1"
+		       xt_defconfig "${xt_defconfig}")
+		file(WRITE "${PROJECT_BINARY_DIR}/library_xt_defconfig" "${xt_defconfig}")
+		# kconfig.cmake looks the file up relative to this directory
+		file(RELATIVE_PATH xt_defconfig_rel "${CMAKE_CURRENT_SOURCE_DIR}"
+		     "${PROJECT_BINARY_DIR}/library_xt_defconfig")
+		set(INIT_CONFIG "${xt_defconfig_rel}" CACHE STRING "Initial .config file" FORCE)
+	else()
+		set(INIT_CONFIG "../arch/host/configs/library_defconfig" CACHE STRING
+		    "Initial .config file" FORCE)
+	endif()
 endif()
 
 include("${SOF_SRC_DIR}/scripts/cmake/version.cmake")
@@ -77,22 +95,17 @@ add_library(sof STATIC "")
 target_link_libraries(sof PRIVATE sof_options)
 target_link_libraries(sof PRIVATE sof_static_libraries)
 
-# Local host architecture & platform runtime in sof-utils/testbench/
+# Local host architecture, platform and runtime in sof-utils/sof-testbench/
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/arch/host" "${PROJECT_BINARY_DIR}/src/arch/host")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/platform/library" "${PROJECT_BINARY_DIR}/src/platform/library")
+add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/runtime" "${PROJECT_BINARY_DIR}/src/runtime")
 
 # Firmware modules, pipeline, buffers, IPC, and math from ${SOF_SRC_DIR}/src/
-add_subdirectory("${SOF_SRC_DIR}/src/ipc" "${PROJECT_BINARY_DIR}/src/ipc")
-add_subdirectory("${SOF_SRC_DIR}/src/audio" "${PROJECT_BINARY_DIR}/src/audio")
-add_subdirectory("${SOF_SRC_DIR}/src/lib" "${PROJECT_BINARY_DIR}/src/lib")
+include("${CMAKE_CURRENT_LIST_DIR}/audio.cmake")
 add_subdirectory("${SOF_SRC_DIR}/src/math" "${PROJECT_BINARY_DIR}/src/math")
 add_subdirectory("${SOF_SRC_DIR}/src/module" "${PROJECT_BINARY_DIR}/src/module")
 if(CONFIG_SAMPLES)
 	add_subdirectory("${SOF_SRC_DIR}/src/samples" "${PROJECT_BINARY_DIR}/src/samples")
-endif()
-add_subdirectory("${SOF_SRC_DIR}/src/drivers" "${PROJECT_BINARY_DIR}/src/drivers")
-if(CONFIG_TRACE)
-	add_subdirectory("${SOF_SRC_DIR}/src/trace" "${PROJECT_BINARY_DIR}/src/trace")
 endif()
 
 sof_append_relative_path_definitions(sof)

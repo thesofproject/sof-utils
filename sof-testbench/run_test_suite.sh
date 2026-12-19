@@ -115,6 +115,8 @@ NAME_FILTER=""
 LIST_ONLY=0
 VERBOSE=0
 SINGLE_SESSION=1
+SAVE_DIR=""
+COMPARE_DIR=""
 
 usage() {
 	cat <<EOF
@@ -126,6 +128,9 @@ Options:
   --single-session        Run all tests in 1 persistent sof-testbench4 -I session (default)
   --per-process           Spawn a fresh sof-testbench4 process per test
   --list                  List all registered test cases and exit
+  --save <dir>            Copy the output files of the tests to <dir>
+  --compare <dir>         Fail tests whose output differs from the files in <dir>
+                          (saved before with --save)
   -v, --verbose           Show full testbench output for passing tests
   -h, --help              Show this help message
 EOF
@@ -152,6 +157,14 @@ while [[ $# -gt 0 ]]; do
 		--list)
 			LIST_ONLY=1
 			shift
+			;;
+		--save)
+			SAVE_DIR="$(mkdir -p "$2" && cd "$2" && pwd)"
+			shift 2
+			;;
+		--compare)
+			COMPARE_DIR="$(cd "$2" && pwd)"
+			shift 2
 			;;
 		-v|--verbose)
 			VERBOSE=1
@@ -352,6 +365,21 @@ run_tb_case() {
 		if ! grep -Eq "${expect_regex}" "${log_file}"; then
 			fail_reason="missing expected pattern '${expect_regex}'"
 		fi
+	fi
+
+	if [[ -z "${fail_reason}" && -n "${COMPARE_DIR}" ]]; then
+		for of in "${out_files[@]}"; do
+			if ! cmp -s "${of}" "${COMPARE_DIR}/$(basename "${of}")"; then
+				fail_reason="output $(basename "${of}") differs from ${COMPARE_DIR}"
+				break
+			fi
+		done
+	fi
+
+	if [[ -z "${fail_reason}" && -n "${SAVE_DIR}" ]]; then
+		for of in "${out_files[@]}"; do
+			[[ -f "${of}" ]] && cp "${of}" "${SAVE_DIR}/"
+		done
 	fi
 
 	if [[ -z "${fail_reason}" ]]; then

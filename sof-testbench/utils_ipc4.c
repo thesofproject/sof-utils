@@ -6,9 +6,7 @@
 
 #include <sof/audio/module_adapter/module/generic.h>
 #include <sof/audio/component_ext.h>
-#include <sof/lib/notifier.h>
 #include <sof/audio/component_ext.h>
-#include <sof/schedule/edf_schedule.h>
 #include <sof/schedule/ll_schedule.h>
 #include <sof/schedule/ll_schedule_domain.h>
 #include <sof/schedule/dp_schedule.h>
@@ -135,8 +133,6 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 	sys_comp_module_volume_interface_init();
 
 	/* other necessary initializations */
-	pipeline_posn_init(sof);
-	init_system_notify(sof);
 	tb_enable_trace(tp->trace_level);
 
 	/* init IPC */
@@ -151,15 +147,10 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 
 	/* init LL scheduler */
 	if (scheduler_init_ll(&domain) < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
+		fprintf(stderr, "error: ll scheduler init\n");
 		return -EINVAL;
 	}
 
-	/* init EDF scheduler */
-	if (scheduler_init_edf() < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
-		return -EINVAL;
-	}
 
 	/* init DP scheduler */
 	if (scheduler_dp_init() < 0) {
@@ -783,14 +774,14 @@ void tb_free_topology(struct testbench_prm *tp)
 
 int tb_set_enum_control(struct testbench_prm *tp, struct tb_ctl *ctl, char *control_params)
 {
-	int control_values[PLATFORM_MAX_CHANNELS];
+	int control_values[CONFIG_PLATFORM_MAX_CHANNELS];
 	char *token, *rest;
 	int ret = 0;
 	int n = 0;
 
 	rest = control_params;
 	while ((token = strtok_r(rest, ",", &rest))) {
-		if (n == PLATFORM_MAX_CHANNELS) {
+		if (n == CONFIG_PLATFORM_MAX_CHANNELS) {
 			fprintf(stderr,
 				"error: number of control values exceeds max channels count.\n");
 			return -EINVAL;
@@ -812,14 +803,14 @@ int tb_set_enum_control(struct testbench_prm *tp, struct tb_ctl *ctl, char *cont
 
 int tb_set_mixer_control(struct testbench_prm *tp, struct tb_ctl *ctl, char *control_params)
 {
-	int control_values[PLATFORM_MAX_CHANNELS];
+	int control_values[CONFIG_PLATFORM_MAX_CHANNELS];
 	char *token, *rest;
 	int n = 0;
 	int ret;
 
 	rest = control_params;
 	while ((token = strtok_r(rest, ",", &rest))) {
-		if (n == PLATFORM_MAX_CHANNELS) {
+		if (n == CONFIG_PLATFORM_MAX_CHANNELS) {
 			fprintf(stderr,
 				"error: number of control values exceeds max channels count.\n");
 			return -EINVAL;

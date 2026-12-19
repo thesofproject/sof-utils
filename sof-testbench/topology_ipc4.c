@@ -39,6 +39,23 @@ static const struct sof_topology_token ipc4_comp_tokens[] = {
 		offsetof(struct ipc4_base_module_cfg, cpc)},
 };
 
+/*
+ * Component domain tokens of the Linux SOF topology ABI that SOF's
+ * kernel/tokens.h does not define yet.
+ */
+#ifndef SOF_TKN_COMP_SCHED_DOMAIN
+#define SOF_TKN_COMP_SCHED_DOMAIN	418
+#endif
+#ifndef SOF_TKN_COMP_DOMAIN_ID
+#define SOF_TKN_COMP_DOMAIN_ID		419
+#endif
+#ifndef SOF_TKN_COMP_STACK_BYTES_REQUIREMENT
+#define SOF_TKN_COMP_STACK_BYTES_REQUIREMENT	420
+#endif
+#ifndef SOF_TKN_COMP_HEAP_BYTES_REQUIREMENT
+#define SOF_TKN_COMP_HEAP_BYTES_REQUIREMENT	421
+#endif
+
 static const struct sof_topology_token ipc4_comp_sched_domain_tokens[] = {
 	{SOF_TKN_COMP_SCHED_DOMAIN, SND_SOC_TPLG_TUPLE_TYPE_STRING, tplg_token_get_comp_domain,
 		offsetof(struct tplg_comp_info, proc_domain)},
@@ -49,9 +66,9 @@ static const struct sof_topology_token ipc4_comp_domain_word_tokens[] = {
 		offsetof(struct tplg_comp_info, core_id)},
 	{SOF_TKN_COMP_DOMAIN_ID, SND_SOC_TPLG_TUPLE_TYPE_WORD, tplg_token_get_uint32_t,
 		offsetof(struct tplg_comp_info, domain_id)},
-	{SOF_TKN_COMP_STACK_BYTES, SND_SOC_TPLG_TUPLE_TYPE_WORD, tplg_token_get_uint32_t,
+	{SOF_TKN_COMP_STACK_BYTES_REQUIREMENT, SND_SOC_TPLG_TUPLE_TYPE_WORD, tplg_token_get_uint32_t,
 		offsetof(struct tplg_comp_info, stack_bytes)},
-	{SOF_TKN_COMP_HEAP_BYTES, SND_SOC_TPLG_TUPLE_TYPE_WORD, tplg_token_get_uint32_t,
+	{SOF_TKN_COMP_HEAP_BYTES_REQUIREMENT, SND_SOC_TPLG_TUPLE_TYPE_WORD, tplg_token_get_uint32_t,
 		offsetof(struct tplg_comp_info, heap_bytes)},
 };
 

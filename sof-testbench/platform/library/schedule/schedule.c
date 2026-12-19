@@ -11,7 +11,6 @@
 #include <sof/schedule/schedule.h>
 #include <rtos/task.h>
 #include <stdint.h>
-#include <rtos/wait.h>
 #include <stdlib.h>
 
 static struct schedulers *testbench_schedulers_ptr; /* Initialized as NULL */

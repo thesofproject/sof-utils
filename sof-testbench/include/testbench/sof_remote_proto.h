@@ -386,19 +386,43 @@ struct sof_net_telem_snapshot {
  * placing sof_tel_ext_hdr at file offset 0x00FC instead of slot offset 0x0100.
  * -------------------------------------------------------------------------
  */
+#ifndef SOF_TEL_EXT_MAGIC
 #define SOF_TEL_EXT_MAGIC		0x324C4554U /* "TEL2" */
+#endif
+#ifndef SOF_TEL_EXT_VERSION
 #define SOF_TEL_EXT_VERSION		1U
+#endif
+#ifndef SOF_TEL_EXT_HDR_OFFSET
 #define SOF_TEL_EXT_HDR_OFFSET		0x0100U
+#endif
 #define SOF_TEL_EXT_DEBUGFS_HDR_OFFSET	0x00FCU
+#ifndef SOF_TEL_MAX_CORES
 #define SOF_TEL_MAX_CORES		5U
+#endif
+#ifndef SOF_TEL_MAX_SECTIONS
 #define SOF_TEL_MAX_SECTIONS		6U
+#endif
+#ifndef SOF_TEL_MAX_HEAPS
 #define SOF_TEL_MAX_HEAPS		6U
+#endif
+#ifndef SOF_TEL_MAX_VMH_BUNDLES
 #define SOF_TEL_MAX_VMH_BUNDLES		10U
+#endif
+#ifndef SOF_TEL_MAX_VPAGE_ELEMS
 #define SOF_TEL_MAX_VPAGE_ELEMS		16U
+#endif
+#ifndef SOF_TEL_MAX_VREGIONS
 #define SOF_TEL_MAX_VREGIONS		16U
+#endif
+#ifndef SOF_TEL_MAX_PIPELINES
 #define SOF_TEL_MAX_PIPELINES		16U
+#endif
+#ifndef SOF_TEL_MAX_GATEWAYS
 #define SOF_TEL_MAX_GATEWAYS		16U
+#endif
+#ifndef SOF_TEL_MAX_THREADS
 #define SOF_TEL_MAX_THREADS		32U
+#endif
 
 /* Canonical MW2 Slot 1 section offsets (64-byte cache-line aligned) */
 #define SOF_TEL_OFF_HOT_LINE0		0x0140U
@@ -409,6 +433,12 @@ struct sof_net_telem_snapshot {
 #define SOF_TEL_OFF_DAI_SEC		0x06C0U
 #define SOF_TEL_OFF_THD_SEC		0x07C0U
 
+/*
+ * The TEL2 sections below are the same as in SOF's sof/debug/telemetry/telemetry.h.
+ * Builds that include that header (the testbench) take its definitions, the
+ * standalone tools take these.
+ */
+#ifndef __SOF_TELEMETRY_H__
 enum sof_tel_section_id {
 	SOF_TEL_SEC_HOT_ZONE	= 1,
 	SOF_TEL_SEC_MEMORY	= 2,
@@ -591,10 +621,18 @@ struct sof_tel_dai_section {
 	struct sof_tel_gw_cold gateways[SOF_TEL_MAX_GATEWAYS];
 } __attribute__((packed));
 
+#ifndef SOF_TEL_THD_FLG_IDLE
 #define SOF_TEL_THD_FLG_IDLE	(1U << 0)
+#endif
+#ifndef SOF_TEL_THD_FLG_USER
 #define SOF_TEL_THD_FLG_USER	(1U << 1)
+#endif
+#ifndef SOF_TEL_THD_FLG_DP
 #define SOF_TEL_THD_FLG_DP	(1U << 2)
+#endif
+#ifndef SOF_TEL_THD_FLG_LL
 #define SOF_TEL_THD_FLG_LL	(1U << 3)
+#endif
 
 struct sof_tel_thread_info {
 	uint32_t thread_id;
@@ -618,6 +656,7 @@ struct sof_tel_thread_section {
 	struct sof_tel_thread_info threads[SOF_TEL_MAX_THREADS];
 	uint8_t  pad[32];
 } __attribute__((packed));
+#endif /* __SOF_TELEMETRY_H__ */
 
 /* Memory Window 3 ("PMW2") constants & structures (8,192 B window) */
 #define SOF_TEL_MW3_MAGIC		0x32574D50U /* "PMW2" */

@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <malloc.h>
 #include <rtos/alloc.h>
-#include <sof/lib/mm_heap.h>
 #include <platform/lib/telemetry_sched.h>
 
 bool __attribute__((weak)) host_platform_account_alloc(const void *ptr, uint32_t flags,
@@ -94,18 +93,6 @@ void sof_heap_free(struct k_heap *heap, void *addr)
 {
 	(void)heap;
 	tb_tracked_free(addr);
-}
-
-void heap_trace(struct mm_heap *heap, int size)
-{
-#if MALLOC_DEBUG
-	malloc_info(0, stdout);
-#endif
-}
-
-void heap_trace_all(int force)
-{
-	heap_trace(NULL, 0);
 }
 
 struct k_heap *sof_sys_heap_get(void)

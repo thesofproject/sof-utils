@@ -23,6 +23,29 @@
 
 ### Architecture
 
+#### Host runtime: SOF modules without the SOF firmware
+
+The testbench builds the SOF audio modules (`src/audio/<module>/`), `src/math` and the
+module API they link against (the sink/source API, `audio_stream.c`, `data_blob.c`,
+`pcm_converter/`) from `SOF_SRC_DIR`. It does not build the SOF firmware infrastructure:
+the testbench is a host application to develop and tune modules, firmware-exact runs use
+the SOF Zephyr `native_sim` target. The host runtime in `runtime/` replaces it:
+
+ * `ipc.c`: performs the IPC4 messages the testbench sends from the topology and the remote
+   server, and provides the IPC services modules call.
+ * `graph.c`: pipelines, modules, the buffers that bind them, pipeline states, module
+   configuration.
+ * `module.c`: the module adapter: creates a module from its IPC4 init data, runs its
+   `struct module_interface`, tracks its memory and data blob handlers.
+ * `pipeline.c`, `component.c`: pipeline walks, triggers, the LL pipeline tasks and DP tasks
+   run by the host schedulers in `platform/library/schedule/`.
+ * `buffer.c`: the buffers between modules and the ring buffers of DP modules.
+ * `gateway.c`: the host and DAI gateways of the copier, which the host does not have.
+
+The host POSIX layer of SOF (`arch/host/posix/include`) provides the headers the modules
+include.
+
+
 #### Multi-Pipeline Graphs & Multi-Pin Binding
 
 `sof-testbench4` parses the full topology widget, route, and PCM lists and constructs the active subgraph selected via `-p <pipeline1,pipeline2,...>`:
@@ -232,6 +255,10 @@ tools/sof-remote-server/sof-remote -H 127.0.0.1 -p 9998 shell "quit"
 ```
 # Run the complete 67-test suite
 tools/testbench/run_test_suite.sh
+
+# Save the outputs of the tests, then check that a change keeps them bit-exact
+tools/testbench/run_test_suite.sh --save /tmp/tb-golden
+tools/testbench/run_test_suite.sh --compare /tmp/tb-golden
 
 # Run a single tier (1..5) or filter by regex
 tools/testbench/run_test_suite.sh --tier 4
