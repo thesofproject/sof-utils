@@ -103,6 +103,7 @@ add_dependencies(${testbench} genconfig check_version_h uuid_reg_h)
 
 target_include_directories(${testbench} PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/include
+	${CMAKE_CURRENT_SOURCE_DIR}/api/include
 	${CMAKE_CURRENT_SOURCE_DIR}/arch/host/include
 	${CMAKE_CURRENT_SOURCE_DIR}/platform/library/include
 	${CMAKE_CURRENT_SOURCE_DIR}/arch/host/posix/include

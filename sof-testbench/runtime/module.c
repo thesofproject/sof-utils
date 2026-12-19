@@ -27,6 +27,7 @@
 #include <sof/ipc/topology.h>
 #include <platform/lib/mailbox.h>
 #include <sof/list.h>
+#include <sof/schedule/ll_schedule.h>
 #include <sof/schedule/schedule.h>
 #include <sof/trace/trace.h>
 #include <ipc4/base-config.h>
@@ -42,7 +43,7 @@ LOG_MODULE_REGISTER(module_adapter, CONFIG_SOF_LOG_LEVEL);
 
 /*
  * Module resources: the memory and the data blob handlers of a module, in
- * the list of its objpool head, freed with the module.
+ * its resource list, freed with the module.
  */
 
 struct tb_mod_res {
@@ -59,7 +60,7 @@ void mod_resource_init(struct processing_module *mod)
 {
 	struct module_resources *res = &mod->priv.resources;
 
-	list_init(&res->objpool.list);
+	list_init(&res->list);
 	res->heap_usage = 0;
 	res->heap_high_water_mark = 0;
 }
@@ -70,7 +71,7 @@ static struct tb_mod_res *mod_res_add(struct processing_module *mod, enum mod_re
 
 	if (r) {
 		r->type = type;
-		list_item_append(&r->list, &mod->priv.resources.objpool.list);
+		list_item_append(&r->list, &mod->priv.resources.list);
 	}
 
 	return r;
@@ -143,7 +144,7 @@ int z_impl_mod_free(struct processing_module *mod, const void *ptr)
 	if (!ptr)
 		return 0;
 
-	list_for_item_safe(item, tmp, &mod->priv.resources.objpool.list) {
+	list_for_item_safe(item, tmp, &mod->priv.resources.list) {
 		struct tb_mod_res *r = container_of(item, struct tb_mod_res, list);
 
 		if (r->ptr == ptr) {
@@ -160,7 +161,7 @@ void z_impl_mod_free_all(struct processing_module *mod)
 {
 	struct list_item *item, *tmp;
 
-	list_for_item_safe(item, tmp, &mod->priv.resources.objpool.list)
+	list_for_item_safe(item, tmp, &mod->priv.resources.list)
 		mod_res_release(mod, container_of(item, struct tb_mod_res, list));
 
 	mod_resource_init(mod);
@@ -172,7 +173,7 @@ struct comp_data_blob_handler *z_impl_mod_data_blob_handler_new(struct processin
 	struct list_item *item;
 	struct tb_mod_res *r;
 
-	list_for_item(item, &mod->priv.resources.objpool.list) {
+	list_for_item(item, &mod->priv.resources.list) {
 		r = container_of(item, struct tb_mod_res, list);
 		if (r->type == MOD_RES_BLOB_HANDLER)
 			return r->bhp;
@@ -203,7 +204,7 @@ int z_impl_mod_data_blob_set(struct processing_module *mod,
 {
 	struct list_item *item;
 
-	list_for_item(item, &mod->priv.resources.objpool.list) {
+	list_for_item(item, &mod->priv.resources.list) {
 		struct tb_mod_res *r = container_of(item, struct tb_mod_res, list);
 
 		if (r->type == MOD_RES_BLOB_HANDLER)

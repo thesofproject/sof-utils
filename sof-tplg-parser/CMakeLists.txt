@@ -72,6 +72,7 @@ target_sources(sof_tplg_parser PRIVATE
 sof_append_relative_path_definitions(sof_tplg_parser)
 
 target_include_directories(sof_tplg_parser PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sof_tplg_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sof-testbench/api/include)
 target_include_directories(sof_tplg_parser PRIVATE ${SOF_SRC_DIR}/src/include)
 target_include_directories(sof_tplg_parser PRIVATE ${SOF_SRC_DIR}/src/audio)
 target_include_directories(sof_tplg_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sof-testbench/arch/host/include)

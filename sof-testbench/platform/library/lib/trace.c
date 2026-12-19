@@ -13,12 +13,3 @@
 /* enable trace by default in testbench */
 int host_trace_level = LOG_LEVEL_ERROR;
 
-/* look up subsystem class name from table */
-char *get_trace_class(uint32_t trace_class)
-{
-	(void)trace_class;
-	/* todo: trace class is deprecated,
-	 * uuid should be used only
-	 */
-	return "unknown";
-}

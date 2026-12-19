@@ -32,6 +32,8 @@ target_include_directories(sof_public_headers INTERFACE ${SOF_SRC_DIR}/src/inclu
 
 add_library(sof_options INTERFACE)
 target_link_libraries(sof_options INTERFACE sof_public_headers)
+# testbench copies of SOF framework headers, before the SOF ones, see api/README.md
+target_include_directories(sof_options BEFORE INTERFACE ${SOF_UTILS_TESTBENCH_DIR}/api/include)
 target_compile_definitions(sof_options INTERFACE BLD_COUNTERS=0)
 # SOF calls the host_telem_*() hooks of this platform (platform/lib/telemetry_sched.h)
 if(NOT TESTBENCH_XTENSA_SIM)
