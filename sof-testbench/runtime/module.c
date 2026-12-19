@@ -31,6 +31,7 @@
 #include <sof/schedule/schedule.h>
 #include <sof/trace/trace.h>
 #include <ipc4/base-config.h>
+#include <ipc4/base_fw.h>
 #include <ipc4/module.h>
 #include <zephyr/logging/log.h>
 

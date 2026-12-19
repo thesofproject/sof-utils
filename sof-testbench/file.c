@@ -11,8 +11,6 @@
 #include <sof/audio/pipeline.h>
 #include <sof/audio/sink_api.h>
 #include <sof/audio/source_api.h>
-#include <sof/audio/stream.h>
-#include <sof/lib/dai.h>
 #include <sof/ipc/common.h>
 #include <ipc/stream.h>
 #include <rtos/init.h>

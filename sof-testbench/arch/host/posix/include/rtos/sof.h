@@ -11,21 +11,13 @@
 #define __POSIX_RTOS_SOF_H__
 
 struct comp_driver_list;
-struct dai_info;
 struct ipc;
-struct ll_schedule_domain;
-struct notify_data;
 
 struct sof {
 	/* IPC state, see runtime/ipc.c */
 	struct ipc *ipc;
 	/* registered component drivers */
 	struct comp_driver_list *comp_drivers;
-	/* read by inline functions of SOF headers the testbench does not call */
-	const struct dai_info *dai_info;
-	struct notify_data *notify_data;
-	struct ll_schedule_domain *platform_timer_domain;
-	struct ll_schedule_domain *platform_dma_domain;
 };
 
 struct sof *sof_get(void);

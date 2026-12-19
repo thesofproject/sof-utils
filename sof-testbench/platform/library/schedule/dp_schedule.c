@@ -7,10 +7,10 @@
 #include <rtos/task.h>
 #include <sof/schedule/schedule.h>
 #include <sof/schedule/dp_schedule.h>
-#include <sof/schedule/ll_schedule_domain.h>
+#include <sof/schedule/ll_schedule.h>
 #include <platform/lib/telemetry_sched.h>
 #include <sof/lib/cpu.h>
-#include <sof/lib/memory.h>
+#include <rtos/alloc.h>
 #include <sof/list.h>
 #include <sof/trace/trace.h>
 #include <stdlib.h>

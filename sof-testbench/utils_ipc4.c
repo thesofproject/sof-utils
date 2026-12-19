@@ -8,7 +8,6 @@
 #include <sof/audio/component_ext.h>
 #include <sof/audio/component_ext.h>
 #include <sof/schedule/ll_schedule.h>
-#include <sof/schedule/ll_schedule_domain.h>
 #include <sof/schedule/dp_schedule.h>
 #include <ipc/stream.h>
 
@@ -91,8 +90,6 @@ int tb_configure_audio_params(struct testbench_prm *tp)
 
 int tb_setup(struct sof *sof, struct testbench_prm *tp)
 {
-	struct ll_schedule_domain domain = {0};
-
 	/* init components */
 	sys_comp_init(sof);
 
@@ -146,11 +143,10 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 	ipc_tr.uuid_p = SOF_UUID(testbench_uuid);
 
 	/* init LL scheduler */
-	if (scheduler_init_ll(&domain) < 0) {
+	if (scheduler_init_ll(NULL) < 0) {
 		fprintf(stderr, "error: ll scheduler init\n");
 		return -EINVAL;
 	}
-
 
 	/* init DP scheduler */
 	if (scheduler_dp_init() < 0) {
