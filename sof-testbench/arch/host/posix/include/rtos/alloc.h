@@ -17,9 +17,10 @@
 #define __SOF_LIB_ALLOC_H__
 
 #include <rtos/bit.h>
+#include <platform/lib/memory.h>
+/* SOF pcm_remap.c uses sof/common.h without including it */
+#include <sof/common.h>
 #include <rtos/string.h>
-#include <sof/trace/trace.h>
-#include <user/trace.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -119,9 +120,6 @@ void *sof_heap_alloc(struct k_heap *heap, uint32_t flags, size_t bytes,
 void sof_heap_free(struct k_heap *heap, void *addr);
 struct k_heap *sof_sys_heap_get(void);
 struct k_heap *sof_sys_user_heap_get(void);
-
-/* trace and log memory allocation statistics across all heaps */
-void heap_trace_all(int force);
 
 /* Posix version of struct mod_alloc_ctx without vregion support */ 
 struct vregion;

@@ -8,7 +8,6 @@
 #ifndef __POSIX_RTOS_KERNEL_H__
 #define __POSIX_RTOS_KERNEL_H__
 
-#include <rtos/wait.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,9 +24,7 @@ typedef struct {
 
 #define Z_TIMEOUT_TICKS(t) ((k_timeout_t) { .ticks = (t) })
 
-#define Z_TIMEOUT_US(t) ((k_timeout_t) { .ticks = clock_us_to_ticks(PLATFORM_DEFAULT_CLOCK, t) })
 
-#define Z_TIMEOUT_MS(t) ((k_timeout_t) { .ticks = clock_ms_to_ticks(PLATFORM_DEFAULT_CLOCK, t) })
 
 struct k_thread;
 static inline bool thread_is_userspace(struct k_thread *thread)
@@ -36,20 +33,8 @@ static inline bool thread_is_userspace(struct k_thread *thread)
 	return false;
 }
 
-static inline void k_sleep(k_timeout_t timeout)
-{
-	wait_delay(timeout.ticks);
-}
 
-static inline void k_msleep(int32_t ms)
-{
-	wait_delay_ms(ms);
-}
 
-static inline void k_usleep(int32_t us)
-{
-	wait_delay_us(us);
-}
 
 struct k_heap {
 	int unused;

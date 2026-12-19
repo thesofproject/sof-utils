@@ -25,6 +25,7 @@
 #include <sof/audio/source_api.h>
 #include <sof/ipc/common.h>
 #include <sof/ipc/topology.h>
+#include <platform/lib/mailbox.h>
 #include <sof/list.h>
 #include <sof/schedule/schedule.h>
 #include <sof/trace/trace.h>

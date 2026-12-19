@@ -14,6 +14,13 @@
 #ifndef __SOF_COMPILER_INFO_H__
 #define __SOF_COMPILER_INFO_H__
 
-#include <arch/compiler_info.h>
+/* read used compilator name and version */
+/* CC_NAME must be null terminated */
+/* See declaration of sof_ipc_cc_version. */
+#define CC_MAJOR __GNUC__
+#define CC_MINOR __GNUC_MINOR__
+#define CC_MICRO __GNUC_PATCHLEVEL__
+#define CC_NAME "GCC"
+#define CC_DESC ""
 
 #endif /* __SOF_COMPILER_INFO_H__ */

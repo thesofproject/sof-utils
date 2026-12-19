@@ -95,10 +95,9 @@ add_library(sof STATIC "")
 target_link_libraries(sof PRIVATE sof_options)
 target_link_libraries(sof PRIVATE sof_static_libraries)
 
-# Local host architecture, platform and drivers in sof-utils/sof-testbench/
+# Local host architecture, platform and runtime in sof-utils/sof-testbench/
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/arch/host" "${PROJECT_BINARY_DIR}/src/arch/host")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/platform/library" "${PROJECT_BINARY_DIR}/src/platform/library")
-add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/drivers/host" "${PROJECT_BINARY_DIR}/src/drivers/host")
 add_subdirectory("${SOF_UTILS_TESTBENCH_DIR}/runtime" "${PROJECT_BINARY_DIR}/src/runtime")
 
 # Firmware modules, pipeline, buffers, IPC, and math from ${SOF_SRC_DIR}/src/

@@ -2,8 +2,6 @@
 
 add_local_sources(sof
 	alloc.c
-	clk.c
-	pm_runtime.c
 	telemetry_sched.c
 	trace.c
 )

@@ -14,7 +14,6 @@
 #include <sof/schedule/ll_schedule_domain.h>
 #include <platform/lib/telemetry_sched.h>
 #include <sof/lib/cpu.h>
-#include <rtos/wait.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>

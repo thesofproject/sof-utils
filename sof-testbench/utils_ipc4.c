@@ -7,7 +7,6 @@
 #include <sof/audio/module_adapter/module/generic.h>
 #include <sof/audio/component_ext.h>
 #include <sof/audio/component_ext.h>
-#include <sof/schedule/edf_schedule.h>
 #include <sof/schedule/ll_schedule.h>
 #include <sof/schedule/ll_schedule_domain.h>
 #include <sof/schedule/dp_schedule.h>
@@ -148,15 +147,10 @@ int tb_setup(struct sof *sof, struct testbench_prm *tp)
 
 	/* init LL scheduler */
 	if (scheduler_init_ll(&domain) < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
+		fprintf(stderr, "error: ll scheduler init\n");
 		return -EINVAL;
 	}
 
-	/* init EDF scheduler */
-	if (scheduler_init_edf() < 0) {
-		fprintf(stderr, "error: edf scheduler init\n");
-		return -EINVAL;
-	}
 
 	/* init DP scheduler */
 	if (scheduler_dp_init() < 0) {

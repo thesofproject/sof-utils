@@ -5,14 +5,15 @@
  * Author: Curtis Malainey <cujomalainey@chromium.org>
  */
 
-#ifdef __SOF_LIB_MAILBOX_H__
-
 #ifndef __PLATFORM_LIB_MAILBOX_H__
 #define __PLATFORM_LIB_MAILBOX_H__
 
-#include <platform/lib/mailbox_layout.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* the mailbox is an array in platform.c */
+uint8_t *get_library_mailbox(void);
+#define MAILBOX_BASE	get_library_mailbox()
 
 #define MAILBOX_DSPBOX_OFFSET	0x0
 #define MAILBOX_DSPBOX_SIZE	0x400
@@ -66,8 +67,3 @@ static inline uint64_t mailbox_sw_reg_read64(size_t offset)
 
 #endif /* __PLATFORM_LIB_MAILBOX_H__ */
 
-#else
-
-#error "This file shouldn't be included from outside of sof/lib/mailbox.h"
-
-#endif /* __SOF_LIB_MAILBOX_H__ */

@@ -39,7 +39,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 #include <platform/platform.h>
-#include <sof/lib/mailbox.h>
+#include <platform/lib/mailbox.h>
 
 #include <stdbool.h>
 #include <stdint.h>

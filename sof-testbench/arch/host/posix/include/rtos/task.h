@@ -14,13 +14,13 @@
 #ifndef __POSIX_RTOS_TASK_H__
 #define __POSIX_RTOS_TASK_H__
 
-#include <arch/schedule/task.h>
 #include <rtos/panic.h>
 #include <sof/list.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <rtos/kernel.h>
+#if CONFIG_PERFORMANCE_COUNTERS
 #include <sof/lib/perf_cnt.h>
+#endif
 
 struct comp_dev;
 struct sof;
@@ -147,29 +147,5 @@ static inline uint64_t task_get_deadline(struct task *task)
  * @param[in,out] data Context pointer passed to task handler.
  * @return Resulting task state.
  */
-enum task_state task_main_secondary_core(void *data);
-
-/**
- * @brief Initialize the main task execution infrastructure in POSIX simulation.
- */
-void task_main_init(void);
-
-/**
- * @brief Free resources allocated for the main task infrastructure in POSIX simulation.
- */
-void task_main_free(void);
-
-/**
- * @brief Start the main SOF background task loop in POSIX simulation.
- * @param[in,out] sof Global SOF context pointer.
- * @return 0 on success, negative error code on failure.
- */
-int task_main_start(struct sof *sof);
-
-/**
- * @brief Signal completion of system startup in POSIX simulation.
- * @return 0 on success, negative error code on failure.
- */
-int start_complete(void);
 
 #endif /* __POSIX_RTOS_TASK_H__ */

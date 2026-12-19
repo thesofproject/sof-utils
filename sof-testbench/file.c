@@ -16,7 +16,6 @@
 #include <sof/ipc/common.h>
 #include <ipc/stream.h>
 #include <rtos/init.h>
-#include <rtos/clk.h>
 #include <rtos/sof.h>
 #include <sof/list.h>
 #include <errno.h>

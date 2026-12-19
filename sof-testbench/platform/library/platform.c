@@ -4,7 +4,7 @@
 //
 // Author: Curtis Malainey <cujomalainey@chromium.org>
 
-#include <sof/lib/mailbox.h>
+#include <platform/lib/mailbox.h>
 #include <stdint.h>
 
 static uint8_t mailbox[MAILBOX_DSPBOX_SIZE +
