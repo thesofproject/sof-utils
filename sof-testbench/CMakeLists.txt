@@ -186,4 +186,11 @@ if(NOT TESTBENCH_XTENSA_SIM)
 			 TB_BIN=$<TARGET_FILE:${testbench}>
 			 TB_CTL_BIN=$<TARGET_FILE:sof-tb-ctl>
 			 ${CMAKE_CURRENT_SOURCE_DIR}/run_test_suite.sh --tier 5)
+	find_package(Python3 COMPONENTS Interpreter)
+	if(Python3_FOUND)
+		add_test(NAME testbench_api_copies
+			 COMMAND ${Python3_EXECUTABLE}
+				 ${CMAKE_CURRENT_SOURCE_DIR}/api/check_api_copies.py
+				 --sof ${SOF_SRC_DIR})
+	endif()
 endif()

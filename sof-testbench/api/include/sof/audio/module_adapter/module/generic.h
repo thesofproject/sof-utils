@@ -119,6 +119,8 @@ struct module_param {
  * \brief module resources block - used for module allocation records
  * The allocations are recorded so that they can be automatically freed
  * when the module unloads.
+ *
+ * Testbench-only: module_resources.list (SOF keeps them in an objpool)
  */
 struct module_resources {
 	struct list_item list;	/* the memory and data blob handlers, see runtime/module.c */

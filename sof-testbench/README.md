@@ -40,10 +40,41 @@ the SOF Zephyr `native_sim` target. The host runtime in `runtime/` replaces it:
  * `pipeline.c`, `component.c`: pipeline walks, triggers, the LL pipeline tasks and DP tasks
    run by the host schedulers in `platform/library/schedule/`.
  * `buffer.c`: the buffers between modules and the ring buffers of DP modules.
- * `gateway.c`: the host and DAI gateways of the copier, which the host does not have.
 
-The host POSIX layer of SOF (`arch/host/posix/include`) provides the headers the modules
-include.
+`copier.c` is a testbench copier: it converts formats between the file components and
+the modules, with the IPC4 copier configuration of SOF but no host or DAI gateways.
+`file.c` stands in for the gateways.
+
+The host layer (`arch/host/posix/include`, `platform/library/include`) provides the
+`rtos/`, `zephyr/` and platform headers the modules include, reduced to what they use.
+
+#### API copies (`api/include`)
+
+The modules use the SOF component, module adapter, buffer, stream, pipeline, IPC and
+scheduler APIs. The testbench keeps copies of those SOF headers in `api/include`, which
+is searched before SOF `src/include`: the types, functions and macros the modules use are
+the same as in the firmware, the internals behind them are the host runtime's, and the
+firmware parts (cache coherence, cross-core IDC, userspace, telemetry, gateways) are
+removed. The other headers (IPC ABI, `module/`, math, the module API library, the
+algorithm headers) are used from SOF as they are.
+
+Each copy names the SOF header and revision it was taken from:
+
+```
+ * Testbench copy of SOF src/include/sof/audio/buffer.h (SOF 193e06469): ...
+```
+
+`api/check_api_copies.py` checks the copies against SOF: every identifier a copy declares
+must still exist in SOF with the same function signature, macro arity, struct member type
+and enum value. Members a copy drops are fine; deliberate differences are listed in the
+copy in a `Testbench-only:` comment. An SOF header that changed since the recorded revision
+is reported as a notice, to review the copy and bump the revision.
+
+```bash
+SOF_SRC_DIR=<sof> ./api/check_api_copies.py      # -v: also list what each copy drops
+```
+
+It also runs as the `testbench_api_copies` CTest test.
 
 
 #### Multi-Pipeline Graphs & Multi-Pin Binding
@@ -244,16 +275,16 @@ tools/sof-remote-server/sof-remote -H 127.0.0.1 -p 9998 shell "quit"
 
 ### Comprehensive Topology & Module Test Suite
 
-`tools/testbench/run_test_suite.sh` executes 67 automated test cases across 5 progressive tiers:
+`run_test_suite.sh` executes 70 automated test cases across 5 progressive tiers:
 
  * **Tier 1 (46 tests)**: All 26 built-in SOF audio processing modules (`dcblock`, `drc`, `drc_multiband`, `dolby-dax`, `eqfir`, `eqiir`, `gain`, `igo_nr`, `level_multiplier`, `mfcc`, `mfccmel`, `micsel`, `micsel_multich`, `rtnr`, `sound_dose`, `tdfb`, `template_comp`, `aria`, `src`, `src_lite`, `asrc`, `crossover`, `google_ctc_audio_processing`, `google_rtc_audio_processing`, `phase_vocoder`, `stft_process`, `mixin`/`mixout`, `host-copier`/`dai-copier`/`module-copier`) across `S32_LE`, `S24_LE`, `S16_LE`, rate conversion (`44.1 kHz <-> 48 kHz`), and multi-channel (`4ch -> 2ch`).
  * **Tier 2 (7 tests)**: Simple to complex multi-pipeline DAG topologies (3x HDMI passthrough, 3-pipeline cascaded `aria->gain->mixin->mixout`, 6-module EFX chain, 1-to-2 fan-out crossover, 2-to-1 fan-in Google RTC AEC, 4ch DMIC `tdfb->drc->eqiir->gain`, and 11-pipeline 6-input/5-output concurrent `sof-hda-generic.tplg`).
  * **Tier 3 (6 tests)**: Combinations of Low-Latency (`LL`) and Data Processing (`DP`) modules (single-thread DP `phase_vocoder`, full-duplex dual-thread DP `phase_vocoder` and `stft_process` `192/48`, `512/128`, `1536/240`, and 6-pipeline LL + 2 DP `src` threads).
  * **Tier 4 (6 tests)**: Multi-Core LL and Cross-Core DP execution across DSP Cores 0, 1, and 2 (`sof-mtl-nocodec.tplg`, `sof-hda-src-generic-dp.tplg`, `sof-mtl-nocodec-dp-core-test.tplg`, `sof-lnl-nocodec-dp-core-test.tplg`, `sof-ptl-nocodec-dp-core-test.tplg`, and `sof-mtl-rt1019-rt5682-dax.tplg`).
- * **Tier 5 (2 tests)**: Runtime control scripts (`-s` with `amixer` and `sof-ctl`) and live `SOFR` v1 TCP remote control & 3-core telemetry inspection (`-S <port> -W` with `sof-remote`).
+ * **Tier 5 (5 tests)**: Runtime control scripts (`-s` with `amixer` and `sof-ctl`), live `SOFR` v1 TCP remote control & 3-core telemetry inspection (`-S <port> -W` with `sof-remote`), the CPC workload simulation with DRAM penalty, the PTL hardware platform preset, and `sof-tb-ctl` batch/REPL IPC4 operations.
 
 ```
-# Run the complete 67-test suite
+# Run the complete 70-test suite
 tools/testbench/run_test_suite.sh
 
 # Save the outputs of the tests, then check that a change keeps them bit-exact
