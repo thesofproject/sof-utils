@@ -609,69 +609,12 @@ static enum file_format get_file_format(char *filename)
 	return FILE_RAW;
 }
 
-#if CONFIG_IPC_MAJOR_4
-/* Minimal support for IPC4 pipeline_comp_trigger()'s dai_get_init_delay_ms() */
-static int file_init_set_dai_data(struct processing_module *mod)
-{
-	struct dai_data *dd;
-	struct copier_data *ccd = module_get_private_data(mod);
-
-	dd = rzalloc(SOF_MEM_FLAG_USER, sizeof(*dd));
-	if (!dd)
-		return -ENOMEM;
-
-	/* Member dd->dai remains NULL. It's sufficient for dai_get_init_delay_ms().
-	 * In such case the functions returns zero delay. Testbench currently has
-	 * no use for the feature.
-	 */
-	ccd->dd[0] = dd;
-	return 0;
-}
-
-static void file_free_dai_data(struct processing_module *mod)
-{
-	struct copier_data *ccd = module_get_private_data(mod);
-
-	rfree(ccd->dd[0]);
-	ccd->dd[0] = NULL;
-}
-#else
-/* Minimal support for IPC3 pipeline_comp_trigger()'s dai_get_init_delay_ms() */
-static int file_init_set_dai_data(struct processing_module *mod)
-{
-	struct dai_data *dd;
-	struct comp_dev *dev = mod->dev;
-
-	dd = rzalloc(SOF_MEM_FLAG_USER, sizeof(*dd));
-	if (!dd)
-		return -ENOMEM;
-
-	/* Member dd->dai remains NULL. It's sufficient for dai_get_init_delay_ms().
-	 * In such case the functions returns zero delay. Testbench currently has
-	 * no use for the feature.
-	 */
-	dev->priv_data = dd;
-	return 0;
-}
-
-static void file_free_dai_data(struct processing_module *mod)
-{
-	struct dai_data *dd;
-	struct comp_dev *dev = mod->dev;
-
-	dd = comp_get_drvdata(dev);
-	rfree(dd);
-	dev->priv_data = NULL;
-}
-#endif
-
 static int file_init(struct processing_module *mod)
 {
 	struct comp_dev *dev = mod->dev;
 	struct module_data *mod_data = &mod->priv;
 	struct copier_data *ccd;
 	struct file_comp_data *cd;
-	int ret;
 
 #if CONFIG_IPC_MAJOR_4
 	const struct ipc4_file_module_cfg *module_cfg =
@@ -738,11 +681,6 @@ static int file_init(struct processing_module *mod)
 		 */
 		if (dev->direction == SOF_IPC_STREAM_CAPTURE) {
 			dev->ipc_config.type = SOF_COMP_DAI;
-			ret = file_init_set_dai_data(mod);
-			if (ret) {
-				fprintf(stderr, "error: failed set dai data.\n");
-				goto error;
-			}
 		}
 		break;
 	case FILE_WRITE:
@@ -759,11 +697,6 @@ static int file_init(struct processing_module *mod)
 		 */
 		if (dev->direction == SOF_IPC_STREAM_PLAYBACK) {
 			dev->ipc_config.type = SOF_COMP_DAI;
-			ret = file_init_set_dai_data(mod);
-			if (ret) {
-				fprintf(stderr, "error: failed set dai data.\n");
-				goto error;
-			}
 		} else {
 			dev->ipc_config.type = SOF_COMP_HOST;
 		}
@@ -788,7 +721,6 @@ error:
 		fclose(cd->fs.rfh);
 	if (cd->fs.wfh)
 		fclose(cd->fs.wfh);
-	file_free_dai_data(mod);
 	free(cd->fs.fn);
 	rfree(cd);
 	rfree(ccd);
@@ -807,7 +739,6 @@ static int file_free(struct processing_module *mod)
 	if (cd->fs.wfh)
 		fclose(cd->fs.wfh);
 
-	file_free_dai_data(mod);
 	free(cd->fs.fn);
 	rfree(cd);
 	rfree(ccd);

@@ -280,7 +280,8 @@ int pipeline_reset(struct pipeline *p, struct comp_dev *host)
 
 /*
  * The latency in blocks between the source of a pipeline and the last
- * component downstream on this core. There is no DAI on the host.
+ * component downstream, and that component if it is a DAI: the testbench
+ * file component.
  */
 struct comp_dev *pipeline_get_dai_comp_latency(uint32_t pipeline_id, uint32_t *latency)
 {
@@ -312,7 +313,7 @@ struct comp_dev *pipeline_get_dai_comp_latency(uint32_t pipeline_id, uint32_t *l
 			*latency += input_data / in_cfg.ibs - output_data / out_cfg.obs;
 
 		if (list_is_empty(&ipc_sink->cd->bsink_list))
-			return NULL;
+			return dev_comp_type(ipc_sink->cd) == SOF_COMP_DAI ? ipc_sink->cd : NULL;
 
 		buffer = buffer_from_list(comp_buffer_list(ipc_sink->cd, PPL_DIR_DOWNSTREAM)->next,
 					  PPL_DIR_DOWNSTREAM);

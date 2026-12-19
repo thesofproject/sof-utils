@@ -45,7 +45,7 @@
 #include "testbench/file.h"
 #include "testbench/file_ipc4.h"
 #include "testbench/utils.h"
-#include "../../src/audio/copier/copier.h"
+#include "copier/copier.h"
 
 /* IPC4 BaseFW Large Config Parameter IDs */
 #define TB_IPC4_FW_CONFIG			0

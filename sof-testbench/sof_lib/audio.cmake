@@ -50,7 +50,6 @@ endif()
 set(SOF_AUDIO_MODULES
 	COMP_ARIA aria
 	COMP_ASRC asrc
-	COMP_COPIER copier
 	COMP_CROSSOVER crossover
 	COMP_DCBLOCK dcblock
 	COMP_DRC drc

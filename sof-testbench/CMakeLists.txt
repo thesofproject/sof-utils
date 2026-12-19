@@ -86,6 +86,7 @@ set(config_h "${CMAKE_CURRENT_BINARY_DIR}/sof_lib/generated/include/autoconfig.h
 add_executable(${testbench}
 	testbench.c
 	file.c
+	copier.c
 	utils.c
 	utils_ipc3.c
 	utils_ipc4.c

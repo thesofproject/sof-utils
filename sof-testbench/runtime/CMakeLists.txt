@@ -9,8 +9,5 @@ add_local_sources(sof
 	component.c
 	pipeline.c
 	module.c
-	gateway.c
 )
 
-# the private headers of the SOF copier, for its gateway stubs
-target_include_directories(sof PRIVATE ${SOF_SRC_DIR}/src/audio)
