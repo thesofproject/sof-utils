@@ -161,10 +161,11 @@ static int copier_prepare(struct processing_module *mod,
 		ipc4_update_buffer_format(sink, &cd->out_fmt[j]);
 	}
 
-	cd->converter[0] = copier_converter(&cd->config.base.audio_fmt, &cd->config.out_fmt);
+	/* pin 0 has the output format of the configuration, or the one set since */
+	cd->converter[0] = copier_converter(&cd->config.base.audio_fmt, &cd->out_fmt[0]);
 	if (!cd->converter[0]) {
 		comp_err(dev, "can't support for in format %d, out format %d",
-			 cd->config.base.audio_fmt.depth, cd->config.out_fmt.depth);
+			 cd->config.base.audio_fmt.depth, cd->out_fmt[0].depth);
 		return -EINVAL;
 	}
 
@@ -186,8 +187,9 @@ static int copier_process(struct processing_module *mod,
 			  struct sof_sink **sinks, int num_of_sinks)
 {
 	struct copier_data *cd = module_get_private_data(mod);
-	uint32_t src_frames_avail, frames = 0;
 	const void *data_ptr, *buf_start;
+	bool active = false;
+	uint32_t frames;
 	struct cir_buf_source src_cir;
 	struct sof_source *source;
 	size_t buf_size;
@@ -198,8 +200,28 @@ static int copier_process(struct processing_module *mod,
 		return 0;
 
 	source = sources[0];
-	src_frames_avail = source_get_data_frames_available(source);
-	ret = source_get_data(source, src_frames_avail * source_get_frame_bytes(source),
+
+	/*
+	 * Every active sink gets the same frames: as many as the source has and
+	 * the sink with the least free space can take, consumed once. The SOF
+	 * copier consumes the count of the last sink instead, which repeats or
+	 * drops frames on the others.
+	 */
+	frames = source_get_data_frames_available(source);
+	for (i = 0; i < num_of_sinks; i++) {
+		struct comp_buffer *sink_c = comp_buffer_get_from_sink(sinks[i]);
+
+		if (comp_buffer_get_sink_component(sink_c)->state != COMP_STATE_ACTIVE)
+			continue;
+		if (IPC4_SRC_QUEUE_ID(sink_get_id(sinks[i])) >= IPC4_COPIER_MODULE_OUTPUT_PINS_COUNT)
+			return -EINVAL;
+		frames = MIN(frames, sink_get_free_frames(sinks[i]));
+		active = true;
+	}
+	if (!active)
+		return 0;
+
+	ret = source_get_data(source, frames * source_get_frame_bytes(source),
 			      &data_ptr, &buf_start, &buf_size);
 	if (ret)
 		return ret;
@@ -219,12 +241,6 @@ static int copier_process(struct processing_module *mod,
 		if (sink_dev->state != COMP_STATE_ACTIVE)
 			continue;
 
-		if (sink_queue_id >= IPC4_COPIER_MODULE_OUTPUT_PINS_COUNT) {
-			source_release_data(source, 0);
-			return -EINVAL;
-		}
-
-		frames = MIN(src_frames_avail, sink_get_free_frames(sinks[i]));
 		sink_bytes = frames * sink_get_frame_bytes(sinks[i]);
 
 		ret = sink_get_buffer(sinks[i], sink_bytes, &sink_ptr, &sink_start, &sink_size);
@@ -244,8 +260,8 @@ static int copier_process(struct processing_module *mod,
 		cd->output_total_data_processed += sink_bytes;
 	}
 
-	/* as the SOF copier: the frames copied to the last active sink */
 	source_release_data(source, frames * source_get_frame_bytes(source));
+	cd->input_total_data_processed += frames * source_get_frame_bytes(source);
 
 	return 0;
 }
@@ -256,6 +272,7 @@ static int copier_set_sink_fmt(struct processing_module *mod, const void *data,
 	const struct ipc4_copier_config_set_sink_format *sink_fmt = data;
 	struct copier_data *cd = module_get_private_data(mod);
 	struct comp_dev *dev = mod->dev;
+	pcm_converter_func converter;
 
 	if (data_size < sizeof(*sink_fmt))
 		return -EINVAL;
@@ -271,9 +288,15 @@ static int copier_set_sink_fmt(struct processing_module *mod, const void *data,
 		return -EINVAL;
 	}
 
+	converter = copier_converter(&sink_fmt->source_fmt, &sink_fmt->sink_fmt);
+	if (!converter) {
+		comp_err(dev, "no conversion from depth %u to depth %u",
+			 sink_fmt->source_fmt.depth, sink_fmt->sink_fmt.depth);
+		return -EINVAL;
+	}
+
 	cd->out_fmt[sink_fmt->sink_id] = sink_fmt->sink_fmt;
-	cd->converter[sink_fmt->sink_id] = copier_converter(&sink_fmt->source_fmt,
-							    &sink_fmt->sink_fmt);
+	cd->converter[sink_fmt->sink_id] = converter;
 
 	return 0;
 }
@@ -332,6 +355,11 @@ static int copier_bind(struct processing_module *mod, const struct bind_info *bi
 
 	if (dev->ipc_config.id != src_id)
 		return 0;
+
+	if (src_queue_id >= IPC4_COPIER_MODULE_OUTPUT_PINS_COUNT) {
+		comp_err(dev, "invalid src_queue %u", src_queue_id);
+		return -EINVAL;
+	}
 
 	comp_dev_for_each_consumer(dev, buffer) {
 		uint32_t id = IPC4_SRC_QUEUE_ID(buf_get_id(buffer));
