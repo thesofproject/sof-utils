@@ -68,13 +68,12 @@ endif()
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/arch/host/configs/library_defconfig" library_defconfig)
 
-if(library_defconfig MATCHES "CONFIG_IPC_MAJOR_4=y")
-	message(STATUS "Selected IPC4 build for testbench")
-	set(testbench "sof-testbench4")
-else()
-	message(STATUS "Selected IPC3 build for testbench")
-	set(testbench "sof-testbench3")
+# The host runtime implements IPC4 only
+if(NOT library_defconfig MATCHES "CONFIG_IPC_MAJOR_4=y")
+	message(FATAL_ERROR "The testbench supports IPC4 only: set CONFIG_IPC_MAJOR_4=y "
+		"in arch/host/configs/library_defconfig")
 endif()
+set(testbench "sof-testbench4")
 
 # Build libsof.a (out-of-tree from ${SOF_SRC_DIR}/src + local host platform)
 # and libsof_tplg_parser.a directly in our local build directory
@@ -88,9 +87,7 @@ add_executable(${testbench}
 	file.c
 	copier.c
 	utils.c
-	utils_ipc3.c
 	utils_ipc4.c
-	topology_ipc3.c
 	topology_ipc4.c
 )
 if(NOT TESTBENCH_XTENSA_SIM)

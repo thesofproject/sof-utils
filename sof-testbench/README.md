@@ -2,8 +2,8 @@
 
 ### Features
 
- * Simulate IPC3 and IPC4 SOF versions with run of set of processing
-   components based on desired topology.
+ * Simulate SOF IPC4 with run of set of processing components based on
+   desired topology.
  * Supports arbitrary multi-pipeline DAG topologies, including linear chains,
    1-to-N fan-out (e.g., crossover), N-to-1 fan-in (e.g., AEC reference + mic,
    deepbuffer + main playback mixing), diamond graphs, `module-copier`
@@ -482,53 +482,10 @@ octave -q --eval "pkg load signal io; [n_fail]=process_test('eq-iir', 32, 32, 48
 See from interactive Octave shell command "help process_test" the
 explanation for the test run parameters.
 
-### Manual run of IPC3 testbench
-
-The testbench build is by default IPC4. The IPC version can be changed by applying next
-patch:
-
-```
-diff --git a/src/arch/host/configs/library_defconfig b/src/arch/host/configs/library_defconfig
-index 1b9483ffe..5c944d292 100644
---- a/src/arch/host/configs/library_defconfig
-+++ b/src/arch/host/configs/library_defconfig
-@@ -22,8 +22,8 @@ CONFIG_COMP_VOLUME=y
- CONFIG_COMP_VOLUME_LINEAR_RAMP=y
- CONFIG_COMP_VOLUME_WINDOWS_FADE=y
- CONFIG_DEBUG_MEMORY_USAGE_SCAN=n
--CONFIG_IPC_MAJOR_3=n
--CONFIG_IPC_MAJOR_4=y
-+CONFIG_IPC_MAJOR_3=y
-+CONFIG_IPC_MAJOR_4=n
- CONFIG_LIBRARY=y
- CONFIG_MATH_IIR_DF2T=y
-```
-
-As an example, process a wav file and listen it. The example
-processing component is DC block. The wav file is first converted with
-sox to raw 32 bit 48 kHz stereo format, then processed by testbench,
-converted back to wav.
-
-```
-cd $SOF_WORKSPACE/sof
-scripts/rebuild-testbench.sh
-scripts/build-tools.sh -t
-sox --encoding signed-integer /usr/share/sounds/alsa/Front_Left.wav -L -r 48000 -c 2 -b 32 in.raw
-tools/testbench/build_testbench/install/bin/sof-testbench3 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-   -t tools/build_tools/test/topology/test-playback-ssp5-mclk-0-I2S-dcblock-s32le-s32le-48k-24576k-codec.tplg \
-   -i in.raw -o out.raw
-sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
-aplay out.wav
-```
-
-The testbench binary can be debugged and profiled with native
-executable tools like gdb, ddd (GUI for gdb), gprof, and valgrind.
-
 ### Manual profiling of testbench run on xtensa
 
-The example is with IPC3 build for Intel MTL platform. The similar commands would work with IPC4
-build also, with changed topology for IPC4. This needs access to Cadence Xplorer toolchain with
-the core confiration for the platform.
+The example is for the Intel MTL platform. This needs access to Cadence Xplorer toolchain with
+the core configuration for the platform.
 
 ```
 cd $SOF_WORKSPACE/sof
@@ -547,7 +504,7 @@ option --profile. Note that this is a lot slower than native run. An
 sox --encoding signed-integer /usr/share/sounds/alsa/Noise.wav -L -r 48000 -c 2 -b 32 in.raw trim 0.0 1.0
 $XTENSA_PATH/xt-run --profile=profile.out tools/testbench/build_xt_testbench/testbench \
    -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-   -t tools/build_tools/test/topology/test-playback-ssp5-mclk-0-I2S-drc-s32le-s32le-48k-24576k-codec.tplg \
+   -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-drc32.tplg \
    -i in.raw -o out.raw 2> trace.txt
 ```
 
