@@ -711,7 +711,8 @@ static const struct audio_buffer_ops ring_buffer_ops = {
 struct ring_buffer *ring_buffer_create(struct comp_dev *dev, size_t min_available,
 				       size_t min_free_space, bool is_shared, uint32_t id)
 {
-	struct mod_alloc_ctx *alloc = dev->mod->priv.resources.alloc;
+	/* the ring buffer is freed with its buffer, which can outlive the module */
+	struct mod_alloc_ctx *alloc = NULL;
 	struct ring_buffer *rb;
 
 	rb = sof_ctx_zalloc(alloc, is_shared ? SOF_MEM_FLAG_COHERENT : 0, sizeof(*rb), 0);

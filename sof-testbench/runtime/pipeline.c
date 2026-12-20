@@ -91,9 +91,15 @@ void pipeline_comp_ll_task_free(struct pipeline *p)
 	if (delayed_trigger_owner[p->core] == p)
 		delayed_trigger_owner[p->core] = NULL;
 
-	/* the host schedulers free their tasks with the scheduler */
+	/* take the tasks off the scheduler, they can still be queued */
+	if (p->trigger_task)
+		schedule_task_free(p->trigger_task);
+	if (p->pipe_task)
+		schedule_task_free(p->pipe_task);
 	sof_ctx_free(p->alloc, p->trigger_task);
 	sof_ctx_free(p->alloc, p->pipe_task);
+	p->trigger_task = NULL;
+	p->pipe_task = NULL;
 }
 
 int pipeline_free(struct pipeline *p)
@@ -736,7 +742,14 @@ int pipeline_xrun_recover(struct pipeline *p)
 
 	p->xrun_bytes = 0;
 
-	return pipeline_trigger(p, p->source_comp, COMP_TRIGGER_START) < 0 ? -EINVAL : 0;
+	/*
+	 * pipeline_trigger() starts with PRE_START, its trigger task then
+	 * starts the pipeline. SOF asks for START, which pipeline_trigger()
+	 * ignores, so the pipeline stays prepared.
+	 */
+	ret = pipeline_trigger(p, p->source_comp, COMP_TRIGGER_PRE_START);
+
+	return ret < 0 ? ret : 0;
 }
 
 /*
@@ -957,16 +970,16 @@ static enum task_state pipeline_trigger_task(void *arg)
 static enum task_state dp_task_run(void *data)
 {
 	struct processing_module *mod = data;
+	uint32_t i;
 	int ret;
 
-#if defined(SOF_HOST_TELEMETRY)
-	uint32_t i;
-
+	/* the processed bytes of this run, as module_adapter_copy() */
 	for (i = 0; i < mod->num_of_sources; i++)
 		source_reset_num_of_processed_bytes(mod->sources[i]);
 	for (i = 0; i < mod->num_of_sinks; i++)
 		sink_reset_num_of_processed_bytes(mod->sinks[i]);
 
+#if defined(SOF_HOST_TELEMETRY)
 	uint64_t telem_start = host_telem_mod_entry(mod->dev, true);
 #endif
 	ret = module_process_sink_src(mod, mod->sources, mod->num_of_sources,
@@ -974,6 +987,11 @@ static enum task_state dp_task_run(void *data)
 #if defined(SOF_HOST_TELEMETRY)
 	host_telem_mod_exit(mod->dev, true, telem_start, ret);
 #endif
+
+	for (i = 0; i < mod->num_of_sources; i++)
+		mod->total_data_consumed += source_get_num_of_processed_bytes(mod->sources[i]);
+	for (i = 0; i < mod->num_of_sinks; i++)
+		mod->total_data_produced += sink_get_num_of_processed_bytes(mod->sinks[i]);
 
 	return SOF_TASK_STATE_RESCHEDULE;
 }

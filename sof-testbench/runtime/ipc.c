@@ -20,6 +20,10 @@
  * All IPC runs in the testbench thread, which can reach every core.
  */
 
+/* before the SOF headers: their __unused macro breaks the glibc mutex type */
+#ifndef CONFIG_XT_SIMULATOR
+#include <pthread.h>
+#endif
 #include <rtos/alloc.h>
 #include <rtos/spinlock.h>
 #include <sof/audio/component_ext.h>
@@ -53,11 +57,24 @@ SOF_DEFINE_REG_UUID(ipc);
 
 DECLARE_TR_CTX(ipc_tr, SOF_UUID(ipc_uuid), LOG_LEVEL_INFO);
 
-/* state of the message being handled */
+/*
+ * The message queue: the LL tasks of the cores run in parallel threads and can
+ * queue notifications. The host spinlocks are no-ops, so the queue has its own
+ * lock. The Xtensa simulator build is single threaded.
+ */
+#ifndef CONFIG_XT_SIMULATOR
+static pthread_mutex_t tb_msg_lock = PTHREAD_MUTEX_INITIALIZER;
+#define tb_msg_list_lock()	pthread_mutex_lock(&tb_msg_lock)
+#define tb_msg_list_unlock()	pthread_mutex_unlock(&tb_msg_lock)
+#else
+#define tb_msg_list_lock()	do { } while (0)
+#define tb_msg_list_unlock()	do { } while (0)
+#endif
+
+/* the trigger tasks of SET_PIPELINE_STATE messages */
 static struct {
-	atomic_t delayed_reply;		/* pipeline tasks the reply waits for */
-	uint32_t delayed_error;		/* error reported by a pipeline task */
-	uint32_t type;			/* message type */
+	atomic_t delayed_reply;		/* trigger tasks still to reply */
+	uint32_t delayed_error;		/* error a trigger task reported */
 } tb_msg;
 
 int ipc_init(struct sof *sof)
@@ -68,8 +85,12 @@ int ipc_init(struct sof *sof)
 	if (!ipc)
 		return -ENOMEM;
 
+	/*
+	 * The message: its two header words, then a payload of up to a full
+	 * message, as a LARGE_CONFIG_GET reply fragment can be.
+	 */
 	ipc->comp_data = rzalloc(SOF_MEM_FLAG_USER | SOF_MEM_FLAG_COHERENT,
-				 SOF_IPC_MSG_MAX_SIZE);
+				 sizeof(struct ipc4_message_request) + SOF_IPC_MSG_MAX_SIZE);
 	if (!ipc->comp_data) {
 		rfree(ipc);
 		return -ENOMEM;
@@ -103,9 +124,8 @@ void host_ipc_free(struct sof *sof)
 void z_impl_ipc_msg_send(struct ipc_msg *msg, void *data, bool high_priority)
 {
 	struct ipc *ipc = ipc_get();
-	k_spinlock_key_t key;
 
-	key = k_spin_lock(&ipc->lock);
+	tb_msg_list_lock();
 
 	/* copy mailbox data to message if not already copied */
 	if (data && msg->tx_size > 0 && msg->tx_size <= SOF_IPC_MSG_MAX_SIZE &&
@@ -116,35 +136,31 @@ void z_impl_ipc_msg_send(struct ipc_msg *msg, void *data, bool high_priority)
 	if (!high_priority && list_is_empty(&msg->list))
 		list_item_append(&msg->list, &ipc->msg_list);
 
-	k_spin_unlock(&ipc->lock, key);
+	tb_msg_list_unlock();
 }
 
 void z_impl_ipc_msg_list_remove(struct ipc_msg *msg)
 {
-	struct ipc *ipc = ipc_get();
-	k_spinlock_key_t key;
-
-	key = k_spin_lock(&ipc->lock);
+	tb_msg_list_lock();
 	list_item_del(&msg->list);
-	k_spin_unlock(&ipc->lock, key);
+	tb_msg_list_unlock();
 }
 
 void ipc_send_queued_msg(void)
 {
 	struct ipc *ipc = ipc_get();
-	struct ipc_msg *msg;
-	k_spinlock_key_t key;
+	struct ipc_msg *msg = NULL;
 
-	key = k_spin_lock(&ipc->lock);
-
+	tb_msg_list_lock();
 	if (!list_is_empty(&ipc->msg_list)) {
 		msg = list_first_item(&ipc->msg_list, struct ipc_msg, list);
 		list_item_del(&msg->list);
-		if (msg->callback)
-			msg->callback(msg);
 	}
+	tb_msg_list_unlock();
 
-	k_spin_unlock(&ipc->lock, key);
+	/* outside the lock: the callback can queue a message */
+	if (msg && msg->callback)
+		msg->callback(msg);
 }
 
 bool z_impl_send_resource_notif(uint32_t resource_id, uint32_t event_type,
@@ -157,9 +173,11 @@ bool z_impl_send_resource_notif(uint32_t resource_id, uint32_t event_type,
 }
 
 /*
- * Compound messages: SET_PIPELINE_STATE replies when the pipeline tasks have
- * run. The testbench runs the schedulers itself after each message, so it
- * does not wait for them.
+ * Compound messages: in SOF, SET_PIPELINE_STATE replies when the trigger tasks
+ * it scheduled have run. The schedulers of the testbench run on the thread
+ * that sends the messages, after it: the reply cannot wait for them. The
+ * trigger tasks reply when they run, at the next LL tick, and an error they
+ * report is kept for tb_ipc_delayed_error().
  */
 
 void z_impl_ipc_compound_pre_start(int msg_id)
@@ -169,35 +187,39 @@ void z_impl_ipc_compound_pre_start(int msg_id)
 
 void z_impl_ipc_compound_post_start(uint32_t msg_id, int ret, bool delayed)
 {
-	if (ret) {
+	if (ret)
 		tr_err(&ipc_tr, "failed to process msg %u status %d", msg_id, ret);
-		atomic_set(&tb_msg.delayed_reply, 0);
-		return;
-	}
 
-	/* decrease counter if it is not scheduled by another thread */
-	if (!delayed)
+	/* no trigger task will reply for this pipeline */
+	if (ret || !delayed)
 		atomic_sub(&tb_msg.delayed_reply, 1);
 }
 
 int z_impl_ipc_wait_for_compound_msg(void)
 {
-	atomic_set(&tb_msg.delayed_reply, 0);
 	return IPC4_SUCCESS;
 }
 
 void z_impl_ipc_msg_reply(struct sof_ipc_reply *reply)
 {
-	if (!atomic_get(&tb_msg.delayed_reply)) {
-		tr_err(&ipc_tr, "unexpected delayed reply");
+	/* a trigger no message waits for, as the restart after an xrun */
+	if (!atomic_get(&tb_msg.delayed_reply))
 		return;
-	}
 
 	atomic_sub(&tb_msg.delayed_reply, 1);
 
-	/* error reported in delayed pipeline task */
-	if (reply->error < 0 && tb_msg.type == SOF_IPC4_GLB_SET_PIPELINE_STATE)
+	if (reply->error < 0) {
+		tr_err(&ipc_tr, "pipeline trigger task failed: %d", reply->error);
 		tb_msg.delayed_error = IPC4_PIPELINE_STATE_NOT_SET;
+	}
+}
+
+uint32_t tb_ipc_delayed_error(void)
+{
+	uint32_t error = tb_msg.delayed_error;
+
+	tb_msg.delayed_error = 0;
+	return error;
 }
 
 /*
@@ -312,9 +334,6 @@ void ipc_cmd(struct ipc_cmd_hdr *hdr)
 
 	tr_info(&ipc_tr, "rx\t: %#x|%#x", in.primary.dat, in.extension.dat);
 
-	atomic_set(&tb_msg.delayed_reply, 0);
-	tb_msg.delayed_error = 0;
-	tb_msg.type = in.primary.r.type;
 
 	switch (in.primary.r.msg_tgt) {
 	case SOF_IPC4_MESSAGE_TARGET_FW_GEN_MSG:
@@ -340,7 +359,7 @@ void ipc_cmd(struct ipc_cmd_hdr *hdr)
 	reply.primary.r.rsp = SOF_IPC4_MESSAGE_DIR_MSG_REPLY;
 	reply.primary.r.msg_tgt = in.primary.r.msg_tgt;
 	reply.primary.r.type = in.primary.r.type;
-	reply.primary.r.status = tb_msg.delayed_error ? tb_msg.delayed_error : err;
+	reply.primary.r.status = err;
 	reply.extension.dat = reply_ext;
 
 	tr_dbg(&ipc_tr, "tx-reply\t: %#x|%#x", reply.primary.dat, reply.extension.dat);

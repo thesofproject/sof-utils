@@ -38,6 +38,7 @@
 #include <ipc4/pipeline.h>
 #include <sof_versions.h>
 
+#include <platform/platform.h>
 #include "testbench/sof_remote_proto.h"
 #include "testbench/remote_server.h"
 #include "testbench/topology_ipc4.h"
@@ -3011,7 +3012,10 @@ static int execute_tb_shell_cmd(const char *cmd, char *out_buf, size_t out_cap)
 			ipc_cmd((struct ipc_cmd_hdr *)mbox);
 			uint32_t st = mbox[0] & 0x00FFFFFFU;
 
+			/* the trigger tasks run, then report their error */
 			schedule_ll_run_tasks();
+			if (!st)
+				st = tb_ipc_delayed_error();
 			off += snprintf(out_buf + off, out_cap - off,
 					"SET_PIPELINE_STATE(inst=%u, state=%u) -> status=%u (%s)\n",
 					inst_id, pstate, st, st == 0 ? "IPC4_SUCCESS" : "FAILED");
@@ -5731,11 +5735,18 @@ static void *tb_client_worker_fn(void *arg)
 				}
 
 				/* If SET_PIPELINE_STATE was sent, run one LL scheduler tick so
-				 * the compound pipeline trigger task completes immediately.
+				 * the compound pipeline trigger task completes immediately,
+				 * and reply with the error it reported.
 				 */
 				if (msg_tgt == SOF_IPC4_MESSAGE_TARGET_FW_GEN_MSG &&
-				    msg_type == SOF_IPC4_GLB_SET_PIPELINE_STATE)
+				    msg_type == SOF_IPC4_GLB_SET_PIPELINE_STATE) {
+					uint32_t delayed_err;
+
 					schedule_ll_run_tasks();
+					delayed_err = tb_ipc_delayed_error();
+					if (delayed_err && !(mbox[0] & 0x00FFFFFFU))
+						mbox[0] |= delayed_err & 0x00FFFFFFU;
+				}
 				if (msg_tgt == SOF_IPC4_MESSAGE_TARGET_FW_GEN_MSG &&
 				    msg_type == SOF_IPC4_GLB_CREATE_PIPELINE)
 					pthread_cond_broadcast(&g_tb_cond);

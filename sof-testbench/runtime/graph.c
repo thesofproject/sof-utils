@@ -209,9 +209,9 @@ void ipc4_audio_format_to_stream_params(const struct ipc4_audio_format *audio_fm
 void ipc4_base_module_cfg_to_stream_params(const struct ipc4_base_module_cfg *base_cfg,
 					   struct sof_ipc_stream_params *params)
 {
-	memset(params, 0, sizeof(*params));
-	params->buffer.size = base_cfg->obs * 2;
+	/* this clears params, set the buffer size after it */
 	ipc4_audio_format_to_stream_params(&base_cfg->audio_fmt, params);
+	params->buffer.size = base_cfg->obs * 2;
 }
 
 void ipc4_update_buffer_format(struct comp_buffer *buf_c, const struct ipc4_audio_format *fmt)
@@ -348,7 +348,8 @@ static int tb_buffer_connect(struct comp_dev *comp, struct comp_buffer *buffer, 
 
 static int tb_core_check(uint32_t core)
 {
-	if (core >= (uint32_t)arch_cpu_num_cores())
+	/* the simulated cores, within the cores the testbench is built for */
+	if (core >= CONFIG_CORE_COUNT || core >= (uint32_t)arch_cpu_num_cores())
 		return -EINVAL;
 
 	/* the cores are threads, started on first use */
@@ -400,6 +401,15 @@ static int tb_pipeline_modules_free(uint32_t pipeline_id)
 {
 	struct ipc *ipc = ipc_get();
 	struct ipc_comp_dev *icd;
+	struct list_item *clist;
+
+	/* a rejected deletion leaves the pipeline as it is */
+	list_for_item(clist, &ipc->comp_list) {
+		icd = container_of(clist, struct ipc_comp_dev, list);
+		if (icd->type == COMP_TYPE_COMPONENT && dev_comp_pipe_id(icd->cd) == pipeline_id &&
+		    icd->cd->state != COMP_STATE_READY)
+			return IPC4_INVALID_RESOURCE_STATE;
+	}
 
 	while ((icd = ipc_get_comp_by_ppl_id(ipc, COMP_TYPE_COMPONENT, pipeline_id, 0))) {
 		struct comp_buffer *buffer, *safe;
@@ -661,6 +671,10 @@ int tb_graph_set_pipeline_state(const struct ipc4_pipeline_set_state *state,
 	int ret;
 
 	if (state->extension.r.multi_ppl) {
+		/* the IDs follow the request header in the message */
+		if (ppl_data->pipelines_count >
+		    (SOF_IPC_MSG_MAX_SIZE - sizeof(*ppl_data)) / sizeof(ppl_data->ppl_id[0]))
+			return IPC4_ERROR_INVALID_PARAM;
 		ppl_count = ppl_data->pipelines_count;
 		ppl_id = ppl_data->ppl_id;
 	} else {
@@ -843,7 +857,6 @@ int tb_graph_bind(const struct ipc4_module_bind_unbind *bu)
 					bu->extension.r.dst_instance_id);
 	struct comp_dev *source = ipc4_get_comp_dev(src_id);
 	struct comp_dev *sink = ipc4_get_comp_dev(sink_id);
-	struct mod_alloc_ctx *alloc = NULL;
 	struct comp_dev *dp = NULL;
 	struct sof_ipc_buffer desc = { 0 };
 	struct comp_buffer *buffer;
@@ -861,8 +874,6 @@ int tb_graph_bind(const struct ipc4_module_bind_unbind *bu)
 			return IPC4_INVALID_REQUEST;	/* DP to DP is not supported */
 		dp = sink;
 	}
-	if (dp && dp->mod)
-		alloc = dp->mod->priv.resources.alloc;
 
 	obs = tb_pin_obs(source, bu->extension.r.src_queue);
 	ibs = tb_pin_ibs(sink, bu->extension.r.dst_queue);
@@ -880,7 +891,12 @@ int tb_graph_bind(const struct ipc4_module_bind_unbind *bu)
 	cores = BIT(source->ipc_config.core) | BIT(sink->ipc_config.core) |
 		BIT(comp_ppl_core(source)) | BIT(comp_ppl_core(sink));
 
-	buffer = buffer_new(alloc, &desc, (cores & (cores - 1)) != 0);
+	/*
+	 * SOF allocates the buffers of a DP module from its memory. A buffer can
+	 * outlive either module it binds, so on the host it has no module
+	 * allocation context.
+	 */
+	buffer = buffer_new(NULL, &desc, (cores & (cores - 1)) != 0);
 	if (!buffer)
 		return IPC4_OUT_OF_MEMORY;
 
@@ -925,10 +941,13 @@ int tb_graph_bind(const struct ipc4_module_bind_unbind *bu)
 	bind_data.source = audio_buffer_get_source(&buffer->audio_buffer);
 	ret = comp_bind(sink, &bind_data);
 	if (ret < 0) {
+		/* as tb_graph_unbind(): disconnect, then unbind the source */
+		pipeline_disconnect(sink, buffer, PPL_CONN_DIR_BUFFER_TO_COMP);
+		pipeline_disconnect(source, buffer, PPL_CONN_DIR_COMP_TO_BUFFER);
 		bind_data.bind_type = COMP_BIND_TYPE_SINK;
 		bind_data.sink = audio_buffer_get_sink(&buffer->audio_buffer);
 		comp_unbind(source, &bind_data);
-		goto disconnect;
+		goto free;
 	}
 
 	if (!sink->direction_set && source->direction_set) {
@@ -967,13 +986,14 @@ int tb_graph_unbind(const struct ipc4_module_bind_unbind *bu)
 	if (!src || !sink)
 		return IPC4_INVALID_RESOURCE_ID;
 
+	/* the buffer ID only has the queues: fan-out buffers can share it */
 	comp_dev_for_each_consumer(src, buf) {
-		if (buf_get_id(buf) == buffer_id) {
+		if (buf_get_id(buf) == buffer_id && comp_buffer_get_sink_component(buf) == sink) {
 			buffer = buf;
 			break;
 		}
 	}
-	if (!buffer || comp_buffer_get_sink_component(buffer) != sink)
+	if (!buffer)
 		return IPC4_INVALID_RESOURCE_ID;
 
 	pipeline_disconnect(src, buffer, PPL_CONN_DIR_COMP_TO_BUFFER);

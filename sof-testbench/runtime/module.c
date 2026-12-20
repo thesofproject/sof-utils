@@ -331,6 +331,9 @@ int module_set_configuration(struct processing_module *mod, uint32_t config_id,
 			return 0;
 		if (data_offset_size > CONFIG_MODULE_MAX_BLOB_SIZE)
 			return -EINVAL;
+		/* the fragment is part of the configuration, SOF does not check it */
+		if (fragment_size > data_offset_size)
+			return -EINVAL;
 
 		md->runtime_params = module_cfg_staging_get(mod, data_offset_size);
 		if (!md->runtime_params)
@@ -1065,7 +1068,8 @@ uint64_t module_adapter_get_total_data_processed(struct comp_dev *dev, uint32_t 
 	if (ops->endpoint_ops && ops->endpoint_ops->get_total_data_processed)
 		return ops->endpoint_ops->get_total_data_processed(dev, stream_no, input);
 
-	return input ? mod->total_data_produced : mod->total_data_consumed;
+	/* SOF returns them the other way round */
+	return input ? mod->total_data_consumed : mod->total_data_produced;
 }
 
 /* endpoint operations: there are no host or DAI endpoints on the host */
