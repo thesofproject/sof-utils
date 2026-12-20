@@ -121,6 +121,8 @@ static uint32_t g_pcm_api_used = SOF_AUDIO_API_ALSA;
 static uint32_t g_pcm_format = SOF_PCM_FMT_S16_LE;
 static uint32_t g_pcm_xruns;
 static uint64_t g_pcm_frames_processed;
+/* samples of a frame the writes split, counted with the next write */
+static uint64_t g_pcm_partial_samples;
 static uint32_t g_pcm_last_rms;
 static uint32_t g_pcm_last_peak;
 static int16_t g_pcm_capture_ring[TB_PCM_CAPTURE_RING_SAMPLES];
@@ -276,8 +278,11 @@ void tb_remote_record_output_samples_s16(const int16_t *samples, size_t count,
 
 	g_pcm_last_rms = (uint32_t)sqrt(sum_sq / (double)count);
 	g_pcm_last_peak = (uint32_t)peak;
-	if (g_pcm_channels > 0)
-		g_pcm_frames_processed += count / g_pcm_channels;
+	if (g_pcm_channels > 0) {
+		g_pcm_partial_samples += count;
+		g_pcm_frames_processed += g_pcm_partial_samples / g_pcm_channels;
+		g_pcm_partial_samples %= g_pcm_channels;
+	}
 	pthread_mutex_unlock(&g_pcm_ring_lock);
 }
 
@@ -320,8 +325,11 @@ void tb_remote_record_output_samples_s32(const int32_t *samples, size_t count,
 
 	g_pcm_last_rms = (uint32_t)sqrt(sum_sq / (double)count);
 	g_pcm_last_peak = (uint32_t)peak;
-	if (g_pcm_channels > 0)
-		g_pcm_frames_processed += count / g_pcm_channels;
+	if (g_pcm_channels > 0) {
+		g_pcm_partial_samples += count;
+		g_pcm_frames_processed += g_pcm_partial_samples / g_pcm_channels;
+		g_pcm_partial_samples %= g_pcm_channels;
+	}
 	pthread_mutex_unlock(&g_pcm_ring_lock);
 }
 
@@ -2073,6 +2081,7 @@ static size_t handle_remote_io_cfg(struct testbench_prm *tp, const char *args_st
 	g_pcm_ring_write_idx = 0;
 	g_pcm_ring_avail = 0;
 	g_pcm_frames_processed = 0;
+	g_pcm_partial_samples = 0;
 	pthread_mutex_unlock(&g_pcm_ring_lock);
 	tb_configure_audio_params(tp);
 

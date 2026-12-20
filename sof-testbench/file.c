@@ -58,7 +58,7 @@ static void mask_sink_s24(struct cir_buf_sink *sink, size_t samples)
 		for (i = 0; i < samples_avail; i++)
 			*snk++ &= 0x00ffffff;
 
-		bytes -= samples * sizeof(int32_t);
+		bytes -= samples_avail * sizeof(int32_t);
 		snk = cir_buf_wrap(snk, sink->buf_start, sink->buf_end);
 	}
 }
@@ -183,7 +183,7 @@ static size_t write_binary_s32(struct file_comp_data *cd, struct cir_buf_source 
 		}
 
 		ret = fwrite(out, sizeof(int32_t), samples_avail, cd->fs.wfh);
-		tb_remote_record_output_samples_s32(src, ret, cd->fs.channels, cd->fs.rate,
+		tb_remote_record_output_samples_s32(out, ret, cd->fs.channels, cd->fs.rate,
 						    fmt == SOF_IPC_FRAME_S24_4LE ? 8 : 16);
 		samples_copied += ret;
 		if (ret < samples_avail) {
