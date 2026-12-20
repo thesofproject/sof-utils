@@ -2321,7 +2321,7 @@ static size_t handle_remote_run_test(struct testbench_prm *tp, const char *args_
 	if (opt_cores) {
 		int nc = atoi(opt_cores);
 
-		if (nc < 1 || nc > TB_TELEM_MAX_CORES ||
+		if (nc < 1 || nc > TB_SIM_MAX_CORES ||
 		    host_platform_set_core_count((uint32_t)nc) < 0) {
 			free(copy);
 			st->sim_cfg = saved_sim_cfg;
@@ -2329,7 +2329,7 @@ static size_t handle_remote_run_test(struct testbench_prm *tp, const char *args_
 			tp->server_wait = saved_server_wait;
 			return off + snprintf(out_buf + off, out_cap - off,
 					      "error: invalid core count '%s' (expected 1..%d)\n",
-					      opt_cores, TB_TELEM_MAX_CORES);
+					      opt_cores, TB_SIM_MAX_CORES);
 		}
 	}
 	if (opt_mem) {

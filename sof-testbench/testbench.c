@@ -144,7 +144,7 @@ static void print_usage(char *executable)
 	printf("  -W Keep testbench running continuously for remote network control\n");
 	printf("  -I Run testbench in interactive network server mode (default port: 9998)\n");
 	printf("  -A <platform|list> Apply hardware platform preset (tgl,tgl-h,mtl,arl,lnl,ptl,wcl,nvl,nvl-s)\n");
-	printf("  -N <num_cores> Set DSP core count (1..%d)\n", TB_TELEM_MAX_CORES);
+	printf("  -N <num_cores> Set DSP core count (1..%d)\n", TB_SIM_MAX_CORES);
 	printf("  -m <hpsram[,lpsram[,dram]]> Set platform memory sizes (e.g. 2816K,64K,16M)\n");
 	printf("  -w <0|1|2|off|virtual|realtime> Enable CPC workload execution time simulation\n");
 	printf("  -F <freq_mhz | core:freq_mhz,...> Set target DSP core clock frequency in MHz/kHz/Hz\n");
@@ -525,10 +525,10 @@ static int parse_input_args(int argc, char **argv, struct testbench_prm *tp)
 	if (opt_cores) {
 		int nc = atoi(opt_cores);
 
-		if (nc < 1 || nc > TB_TELEM_MAX_CORES ||
+		if (nc < 1 || nc > TB_SIM_MAX_CORES ||
 		    host_platform_set_core_count((uint32_t)nc) < 0) {
 			fprintf(stderr, "Error: core count (-N) must be between 1 and %d\n",
-				TB_TELEM_MAX_CORES);
+				TB_SIM_MAX_CORES);
 			return -EINVAL;
 		}
 	}

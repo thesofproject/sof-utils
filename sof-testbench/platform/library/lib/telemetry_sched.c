@@ -135,7 +135,7 @@ static const struct host_platform_preset g_platform_presets[] = {
 		.aliases           = "host,sof-testbench4,generic",
 		.desc              = "SOF Host Testbench Default (8-Core Virtual DSP)",
 		.hw_ip_version     = 4,
-		.num_cores         = TB_TELEM_MAX_CORES,
+		.num_cores         = TB_SIM_MAX_CORES,
 		.freq_hz           = (uint32_t)TB_DSP_NOMINAL_HZ,
 		.hpsram_size_bytes = 47UL * 65536UL,	/* 3008 KB (47 x 64 KB) */
 		.lpsram_size_bytes = 64UL * 1024UL,	/* 64 KB */
@@ -145,13 +145,13 @@ static const struct host_platform_preset g_platform_presets[] = {
 
 static struct host_sched_telemetry g_sched_telem = {
 	.enabled = true,
-	.num_cores = TB_TELEM_MAX_CORES,
+	.num_cores = TB_SIM_MAX_CORES,
 	.hw_cfg = {
 		.platform_name      = "sof-testbench4",
 		.arch_desc          = "SOF Host Testbench Default (8-Core Virtual DSP)",
 		.hw_ip_version      = 4,
-		.num_cores          = TB_TELEM_MAX_CORES,
-		.enabled_cores_mask = (1U << TB_TELEM_MAX_CORES) - 1U,
+		.num_cores          = TB_SIM_MAX_CORES,
+		.enabled_cores_mask = (1U << TB_SIM_MAX_CORES) - 1U,
 		.default_freq_hz    = (uint32_t)TB_DSP_NOMINAL_HZ,
 		.hpsram_size_bytes  = 47UL * 65536UL,
 		.lpsram_size_bytes  = 64UL * 1024UL,
@@ -174,8 +174,8 @@ static void ensure_sim_cfg_defaults(void)
 	int c;
 
 	if (g_sched_telem.hw_cfg.num_cores == 0 ||
-	    g_sched_telem.hw_cfg.num_cores > TB_TELEM_MAX_CORES)
-		g_sched_telem.hw_cfg.num_cores = TB_TELEM_MAX_CORES;
+	    g_sched_telem.hw_cfg.num_cores > TB_SIM_MAX_CORES)
+		g_sched_telem.hw_cfg.num_cores = TB_SIM_MAX_CORES;
 	g_sched_telem.num_cores = g_sched_telem.hw_cfg.num_cores;
 
 	max_mask = (1U << g_sched_telem.hw_cfg.num_cores) - 1U;
@@ -284,7 +284,7 @@ int host_platform_apply_preset(const char *name)
 		 sizeof(g_sched_telem.hw_cfg.arch_desc), "%s", p->desc);
 	g_sched_telem.hw_cfg.hw_ip_version = p->hw_ip_version;
 	g_sched_telem.hw_cfg.num_cores =
-		(p->num_cores <= TB_TELEM_MAX_CORES) ? p->num_cores : TB_TELEM_MAX_CORES;
+		(p->num_cores <= TB_SIM_MAX_CORES) ? p->num_cores : TB_SIM_MAX_CORES;
 	g_sched_telem.num_cores = g_sched_telem.hw_cfg.num_cores;
 	g_sched_telem.hw_cfg.enabled_cores_mask =
 		(1U << g_sched_telem.hw_cfg.num_cores) - 1U;
@@ -307,7 +307,7 @@ int host_platform_apply_preset(const char *name)
 
 int host_platform_set_core_count(uint32_t num_cores)
 {
-	if (num_cores == 0 || num_cores > TB_TELEM_MAX_CORES)
+	if (num_cores == 0 || num_cores > TB_SIM_MAX_CORES)
 		return -1;
 
 	TELEM_LOCK();

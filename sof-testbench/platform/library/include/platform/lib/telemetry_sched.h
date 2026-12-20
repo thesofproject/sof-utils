@@ -23,6 +23,8 @@
 #else
 #define TB_TELEM_MAX_CORES	4
 #endif
+/* the cores a platform can simulate: the ones the testbench is built for */
+#define TB_SIM_MAX_CORES	CONFIG_CORE_COUNT
 #define TB_TELEM_MAX_PIPES	32
 #define TB_TELEM_MAX_MODS	128
 #define TB_TELEM_MAX_PINS	4
