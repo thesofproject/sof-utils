@@ -145,6 +145,16 @@ def statements(text):
     return stmts
 
 
+def enum_value(base, off):
+    """the value of an enumerator: off after the last explicit value base"""
+    if base is None:
+        return str(off)
+    try:
+        return str(int(base, 0) + off)
+    except ValueError:
+        return base if off == 0 else f'{base}+{off}'
+
+
 def member_entries(body):
     out = {}
     for m in split_top(body, ';'):
@@ -192,13 +202,18 @@ def parse(path):
         for m in re.finditer(r'\b(struct|union|enum)\s+(\w+)?\s*\{(.*)\}', s):
             kind, name, body = m.group(1), m.group(2), m.group(3)
             if kind == 'enum':
-                val = None
+                # implicit values count on from the previous enumerator
+                base, off = None, -1
                 for e in split_top(body, ','):
                     e = norm(e)
                     if not e:
                         continue
-                    en, _, ev = e.partition('=')
-                    decls[en.strip()] = ('enumerator', ev.strip() or None)
+                    en, eq, ev = e.partition('=')
+                    if eq:
+                        base, off = norm(ev), 0
+                    else:
+                        off += 1
+                    decls[en.strip()] = ('enumerator', enum_value(base, off))
             elif name:
                 decls[kind + ' ' + name] = (kind, member_entries(body))
         if s.startswith('typedef'):
