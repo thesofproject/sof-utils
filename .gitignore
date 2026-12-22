@@ -6,6 +6,7 @@ __pycache__/
 # Packaging / build artifacts
 build/
 build_*/
+sof-testbench/profile/
 dist/
 *.egg-info/
 .eggs/

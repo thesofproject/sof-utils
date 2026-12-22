@@ -99,7 +99,7 @@ It also runs as the `testbench_api_copies` CTest test.
    * Each Data Processing (DP) module (`COMP_PROCESSING_DOMAIN_DP`) runs in its own dedicated `pthread` pinned to the host CPU core corresponding to the module's topology `core_id`.
    * Cross-core and same-core LL-to-DP and DP-to-LL connections communicate through lock-free single-producer single-consumer (SPSC) shared `ring_buffer` instances.
  * **Xtensa Simulator & Single-Threaded C Library Partitioning (`ll_schedule.c` / `dp_schedule.c`)**:
-   * When built for the Xtensa simulator (`xt-run` via `scripts/rebuild-testbench.sh -p <platform>`, or manually with `-DTESTBENCH_XTENSA_SIM=ON`), CMake automatically selects the pure standard-C cooperative schedulers (`ll_schedule.c` and `dp_schedule.c`) instead of `ll_schedule_pthread.c` and `dp_schedule_pthread.c`.
+   * When built for the Xtensa simulator (`xt-run` via `scripts/rebuild-testbench.sh -p <platform>` of this directory, or manually with `-DTESTBENCH_XTENSA_SIM=ON`), CMake automatically selects the pure standard-C cooperative schedulers (`ll_schedule.c` and `dp_schedule.c`) instead of `ll_schedule_pthread.c` and `dp_schedule_pthread.c`.
    * This eliminates dependencies on `<pthread.h>`, `-lpthread`, `<sched.h>`, and `clock_gettime` that are unavailable in the Xtensa newlib (`-mlsp=sim`) runtime, while executing DP modules synchronously inside `scheduler_dp_ll_tick()` so their instruction cycles are included in `XT_RSR_CCOUNT()` profiling.
 
 #### Per-Core, Per-Pipeline, and Per-Module Scheduling & Buffer Entry/Exit Telemetry (`telemetry_sched.c`)
@@ -190,11 +190,17 @@ scripts. It executes a simple chirp waveform test for a number of
 processing components.  Corrupted audio or failure in execution
 or a memory violation results to fail of test.
 
+The commands of this README run from the SOF repository, `$SOF_WORKSPACE/sof`,
+with sof-utils next to it in `$SOF_WORKSPACE/sof-utils`, as in the SOF west
+workspace. The testbench builds the modules of that SOF tree; set `SOF_SRC_DIR`
+to use another one.
+
 ```
 cd $SOF_WORKSPACE/sof
 scripts/build-tools.sh
-scripts/rebuild-testbench.sh
-scripts/host-testbench.sh
+../sof-utils/sof-testbench/scripts/rebuild-testbench.sh
+TESTBENCH_BIN=../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 \
+   scripts/host-testbench.sh
 ```
 
 ### Manual run of IPC4 testbench
@@ -212,7 +218,7 @@ and dai pipeline 2. Therefore the command line has option -p 1,2.
 ```
 cd $SOF_WORKSPACE/sof
 sox --encoding signed-integer /usr/share/sounds/alsa/Front_Left.wav -L -r 48000 -c 2 -b 32 in.raw
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE \
   -p 1,2 -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-eqiir32.tplg \
   -i in.raw -o out.raw
 sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
@@ -228,27 +234,27 @@ files separated with comma. Use e.g. -i i1.raw,i2.raw
 
 ```
 # 1-to-2 Fan-Out (2-way Crossover across pipelines 1, 101, 102)
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
   -t tools/build_tools/topology/topology2/development/sof-tgl-nocodec-crossover-2way.tplg \
   -p 1,101,102 -i in.raw -o out_sink1.raw,out_sink2.raw
 
 # 2-to-1 Fan-In (Google RTC AEC capture + playback reference across pipelines 7, 8, 12)
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 16000 -R 16000 -c 2 -n 2 -b S16_LE \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 16000 -R 16000 -c 2 -n 2 -b S16_LE \
   -t tools/build_tools/topology/topology2/development/sof-tgl-nocodec-rtcaec.tplg \
   -p 7,8,12 -i mic_in.raw,ref_in.raw -o aec_out.raw
 
 # Multiple DP Modules in Dedicated Threads (Playback + Capture Phase Vocoder)
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
   -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-phase_vocoder32.tplg \
   -p 1,2,3,4 -i pb_in.raw,cap_in.raw -o pb_out.raw,cap_out.raw
 
 # Multi-Core LL & Cross-Core DP Execution (Core 0 Capture LL, Core 1 DP SRC threads, Core 2 Playback/Capture LL)
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
   -t tools/build_tools/topology/topology2/development/sof-mtl-nocodec-dp-core-test.tplg \
   -p 5,6,7,8,11,12 -i pb_in.raw,cap1_in.raw,cap2_in.raw -o pb_out.raw,cap1_out.raw,cap2_out.raw
 
 # Interactive Remote Server Mode (connect with sof-remote or tools/softop/softop.py)
-tools/testbench/build_testbench/sof-testbench4 \
+../sof-utils/sof-testbench/build_testbench/sof-testbench4 \
   -t tools/build_tools/topology/topology2/target/sof-ipc4-tplg/sof-hda-generic.tplg \
   -p 1,2 -S 9998 -W
 
@@ -285,18 +291,18 @@ tools/sof-remote-server/sof-remote -H 127.0.0.1 -p 9998 shell "quit"
 
 ```
 # Run the complete 70-test suite
-tools/testbench/run_test_suite.sh
+../sof-utils/sof-testbench/run_test_suite.sh
 
 # Save the outputs of the tests, then check that a change keeps them bit-exact
-tools/testbench/run_test_suite.sh --save /tmp/tb-golden
-tools/testbench/run_test_suite.sh --compare /tmp/tb-golden
+../sof-utils/sof-testbench/run_test_suite.sh --save /tmp/tb-golden
+../sof-utils/sof-testbench/run_test_suite.sh --compare /tmp/tb-golden
 
 # Run a single tier (1..5) or filter by regex
-tools/testbench/run_test_suite.sh --tier 4
-tools/testbench/run_test_suite.sh --filter "mcore|fanout|fanin"
+../sof-utils/sof-testbench/run_test_suite.sh --tier 4
+../sof-utils/sof-testbench/run_test_suite.sh --filter "mcore|fanout|fanin"
 
 # Or run via CTest from the testbench build directory
-ctest --test-dir tools/testbench/build_testbench --output-on-failure
+ctest --test-dir ../sof-utils/sof-testbench/build_testbench --output-on-failure
 ```
 
 ### Apply controls to simulation
@@ -323,7 +329,7 @@ and check the impact to processed signal with next commands:
 ```
 sox -n --encoding signed-integer -L -r 48000 -c 2 -b 32 in.raw synth 3 sine 997 norm -3
 
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE   -p 1,2 \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE   -p 1,2 \
  -t tools/build_tools/topology/topology2/production/sof-hda-generic.tplg \
 -i in.raw -o out.raw -s controls.sh
 
@@ -358,7 +364,7 @@ sof-ctl -c name='Post Mixer Analog Playback IIR Eq bytes' -s tools/ctl/ipc4/eq_i
 ```
 sox -n --encoding signed-integer -L -r 48000 -c 2 -b 32 in.raw synth 5 pinknoise norm -20
 
-tools/testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE -p 1,2 \
+../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE -p 1,2 \
  -t tools/build_tools/topology/topology2/production/sof-hda-generic.tplg \
  -i in.raw -o out.raw -s controls.sh
 
@@ -367,11 +373,11 @@ sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
 
 ### Run testbench with helper script
 
-The scripts/sof-testbench-helper.sh simplifies the task. See the help
+The `scripts/sof-testbench-helper.sh` script of this directory simplifies the task. See the help
 text shown with option -h.
 
 ```
-Usage: scripts/sof-testbench-helper.sh <options>
+Usage: sof-testbench-helper.sh <options>
 Options
   -b <bits>, default 32
   -c <channels>, default 2
@@ -388,14 +394,14 @@ Options
   -x runs testbench with xt-run simulator
 
 Example: run DRC with xt-run with profiling (slow)
-scripts/sof-testbench-helper.sh -x -m drc -p profile-drc32.txt
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -x -m drc -p profile-drc32.txt
 
 Example: process with native build DRC file Front_Center.wav (fast)
-scripts/sof-testbench-helper.sh -m drc -i /usr/share/sounds/alsa/Front_Center.wav \
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -m drc -i /usr/share/sounds/alsa/Front_Center.wav \
   -o ~/tmp/Front_Center_with_DRC.wav
 
 Example: check component eqiir with valgrind
-scripts/sof-testbench-helper.sh -v -m eqiir
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -v -m eqiir
 ```
 
 The above manual run can be executed with single command. The -i could
@@ -403,7 +409,7 @@ be omitted as well since the ALSA clip is the default input wav.
 
 
 ```
-scripts/sof-testbench-helper.sh -m eqiir -i /usr/share/sounds/alsa/Front_Center.wav -o out.wav
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -m eqiir -i /usr/share/sounds/alsa/Front_Center.wav -o out.wav
 ```
 
 To run the same example with Xtensa simulator (MTL platform), set up
@@ -416,8 +422,8 @@ replaces host-copier and dai-copier are excluded.
 ```
 export XTENSA_TOOLS_ROOT=~/xtensa/XtDevTools
 export ZEPHYR_TOOLCHAIN_VARIANT=xt-clang
-scripts/rebuild-testbench.sh -p mtl
-scripts/sof-testbench-helper.sh -x -m eqiir -i /usr/share/sounds/alsa/Front_Center.wav -o out.wav
+../sof-utils/sof-testbench/scripts/rebuild-testbench.sh -p mtl
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -x -m eqiir -i /usr/share/sounds/alsa/Front_Center.wav -o out.wav
 ```
 
 ### Run Xtensa profiler with helper script
@@ -426,7 +432,7 @@ When profiling add to above run script option -p, e.g. (can omit output wav conv
 
 
 ```
-scripts/sof-testbench-helper.sh -x -m eqiir -p profile-eqiir.txt
+../sof-utils/sof-testbench/scripts/sof-testbench-helper.sh -x -m eqiir -p profile-eqiir.txt
 less profile-eqiir.txt
 ```
 
@@ -452,19 +458,19 @@ hda-generic topologies with multiple SOF components in it. The help
 for the script is shown with option -h:
 
 ```
-Usage: scripts/sof-testbench-build-profile.sh <options>
+Usage: sof-testbench-build-profile.sh <options>
   -d <directory> directory to place code profiling reports
   -h shows this text
-  -p <platform> sets platform for scripts/rebuild-testbench.sh
+  -p <platform> sets platform for rebuild-testbench.sh
 ```
 
 It can be run for platform mtl with command
 ```
-scripts/sof-testbench-build-profile.sh -p mtl
+../sof-utils/sof-testbench/scripts/sof-testbench-build-profile.sh -p mtl
 ```
 
 The profiling reports and component run logs (with MCPS) can be found
-from default directory tools/testbench/profile.
+from the default directory, `profile` in this directory.
 
 ### Perform audio processing quality checks
 
@@ -491,8 +497,8 @@ the core configuration for the platform.
 cd $SOF_WORKSPACE/sof
 export XTENSA_TOOLS_ROOT=~/xtensa/XtDevTools
 export ZEPHYR_TOOLCHAIN_VARIANT=xt-clang
-scripts/rebuild-testbench.sh -p mtl
-source tools/testbench/build_xt_testbench/xtrun_env.sh
+../sof-utils/sof-testbench/scripts/rebuild-testbench.sh -p mtl
+source ../sof-utils/sof-testbench/build_xt_testbench/xtrun_env.sh
 ```
 
 Next the testbench is run with xt-run simulator. The example component
@@ -502,7 +508,7 @@ option --profile. Note that this is a lot slower than native run. An
 
 ```
 sox --encoding signed-integer /usr/share/sounds/alsa/Noise.wav -L -r 48000 -c 2 -b 32 in.raw trim 0.0 1.0
-$XTENSA_PATH/xt-run --profile=profile.out tools/testbench/build_xt_testbench/testbench \
+$XTENSA_PATH/xt-run --profile=profile.out ../sof-utils/sof-testbench/build_xt_testbench/sof-testbench4 \
    -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
    -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-drc32.tplg \
    -i in.raw -o out.raw 2> trace.txt
@@ -511,6 +517,6 @@ $XTENSA_PATH/xt-run --profile=profile.out tools/testbench/build_xt_testbench/tes
 Then convert the profiler data to readable format and check it.
 
 ```
-$XTENSA_PATH/xt-gprof tools/testbench/build_xt_testbench/testbench profile.out > example_profile.txt
+$XTENSA_PATH/xt-gprof ../sof-utils/sof-testbench/build_xt_testbench/sof-testbench4 profile.out > example_profile.txt
 less example_profile.txt
 ```
