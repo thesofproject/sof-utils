@@ -4,7 +4,7 @@
 use sof_probes::{Format, Packet, Parser};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
 
@@ -25,7 +25,7 @@ const WAV_HEADER: u64 = 44;
 struct Output {
     path: String,
     /// `None` means standard output.
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     format: Format,
     packets: u64,
     bytes: u64,
@@ -48,7 +48,7 @@ impl Output {
                 }
                 file.write_all(&wav_header(format))?;
             }
-            Some(file)
+            Some(BufWriter::new(file))
         };
         Ok(Self {
             path,
@@ -77,11 +77,17 @@ impl Output {
         Ok(())
     }
 
-    /// Fills in the sizes, so that the file is valid even if we are killed.
-    fn update_header(&self) -> io::Result<()> {
-        let Some(file) = self.file.as_ref().filter(|_| self.format.is_audio()) else {
-            return Ok(());
+    /// Writes out the data and its size, so that the file is valid even if we
+    /// are killed.
+    fn flush(&mut self) -> io::Result<()> {
+        let Some(file) = &mut self.file else {
+            return io::stdout().flush();
         };
+        file.flush()?;
+        if !self.format.is_audio() {
+            return Ok(());
+        }
+        let file = file.get_ref();
         let size = |n: u64| u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes();
         file.write_all_at(&size(self.bytes + WAV_HEADER - 8), 4)?;
         file.write_all_at(&size(self.bytes), WAV_HEADER - 4)
@@ -140,8 +146,7 @@ fn run(mut input: impl Read, log: bool, json: bool) -> io::Result<bool> {
             };
             output.write(&packet)?;
         }
-        outputs.values().try_for_each(Output::update_header)?;
-        io::stdout().flush()?;
+        outputs.values_mut().try_for_each(Output::flush)?;
         if len == 0 {
             break;
         }
