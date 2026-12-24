@@ -996,20 +996,20 @@ static enum task_state dp_task_run(void *data)
 	return SOF_TASK_STATE_RESCHEDULE;
 }
 
-int pipeline_comp_dp_task_init(struct comp_dev *comp, struct vregion *vreg)
+int pipeline_comp_dp_task_init(const struct scheduler_dp_module *dpm,
+			       const struct module_ext_init_data *ext_init)
 {
-	struct processing_module *mod = comp_mod(comp);
+	struct comp_dev *comp = dpm->dev;
 	struct task_ops ops = { .run = dp_task_run, };
 	size_t stack_size = CONFIG_SOF_STACK_SIZE;
 
 	if (comp->task)
 		return 0;
 
-	if (mod->priv.cfg.ext_data && mod->priv.cfg.ext_data->dp_data &&
-	    mod->priv.cfg.ext_data->dp_data->stack_bytes > 0)
-		stack_size = MAX(mod->priv.cfg.ext_data->dp_data->stack_bytes,
+	if (ext_init && ext_init->dp_data && ext_init->dp_data->stack_bytes > 0)
+		stack_size = MAX(ext_init->dp_data->stack_bytes,
 				 CONFIG_ZEPHYR_DP_SCHEDULER_MIN_STACK_SIZE);
 
-	return scheduler_dp_task_init(&comp->task, SOF_UUID(dp_task_uuid), &ops, mod, vreg,
-				      comp->ipc_config.core, stack_size, 0);
+	return scheduler_dp_task_init(&comp->task, SOF_UUID(dp_task_uuid), &ops, dpm,
+				      stack_size, 0);
 }

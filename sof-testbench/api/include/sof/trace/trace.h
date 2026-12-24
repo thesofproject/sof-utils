@@ -10,7 +10,7 @@
 
 /*
  * Testbench copy of SOF src/include/sof/trace/trace.h (and trace-host.h),
- * from SOF 7166e3f86: the same API, a host implementation that prints the
+ * from SOF dae0dcfb8: the same API, a host implementation that prints the
  * trace messages to stderr up to the testbench trace level.
  */
 

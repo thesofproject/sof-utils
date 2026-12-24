@@ -6,7 +6,7 @@
  */
 
 /*
- * Testbench copy of SOF src/include/sof/schedule/ll_schedule.h (SOF 193e06469): the API the SOF
+ * Testbench copy of SOF src/include/sof/schedule/ll_schedule.h (SOF dae0dcfb8): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 

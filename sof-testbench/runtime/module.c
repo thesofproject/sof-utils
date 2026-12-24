@@ -27,6 +27,7 @@
 #include <sof/ipc/topology.h>
 #include <platform/lib/mailbox.h>
 #include <sof/list.h>
+#include <sof/schedule/dp_schedule.h>
 #include <sof/schedule/ll_schedule.h>
 #include <sof/schedule/schedule.h>
 #include <sof/trace/trace.h>
@@ -684,10 +685,19 @@ struct comp_dev *module_adapter_new_ext(const struct comp_driver *drv,
 			dev->period = ipc_pipe->pipeline->period;
 	}
 
-	if (config->proc_domain == COMP_PROCESSING_DOMAIN_DP &&
-	    pipeline_comp_dp_task_init(dev, NULL)) {
-		comp_cl_err(drv, "DP task creation failed");
-		goto err;
+	if (config->proc_domain == COMP_PROCESSING_DOMAIN_DP) {
+		const struct scheduler_dp_module dpm = {
+			.mod = mod,
+			.dev = dev,
+			.drv = drv,
+			.comp_id = config->id,
+			.core = config->core,
+		};
+
+		if (pipeline_comp_dp_task_init(&dpm, &ext_data)) {
+			comp_cl_err(drv, "DP task creation failed");
+			goto err;
+		}
 	}
 
 	ret = module_init_data(mod, config, &spec);

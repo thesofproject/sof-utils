@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
 /*
- * Testbench copy of SOF src/include/sof/schedule/dp_schedule.h (SOF 193e06469): the API the SOF
+ * Testbench copy of SOF src/include/sof/schedule/dp_schedule.h (SOF dae0dcfb8): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 /*
@@ -46,12 +46,23 @@ struct vregion;
 
 int scheduler_dp_init(void);
 
+struct comp_driver;
+struct comp_dev;
+
+/* The objects of a DP module that its creator holds. */
+struct scheduler_dp_module {
+	struct processing_module *mod;	/**< the module */
+	struct comp_dev *dev;		/**< its component */
+	const struct comp_driver *drv;	/**< its driver */
+	struct vregion *vreg;		/**< its region, NULL if it has none */
+	uint32_t comp_id;		/**< component ID from the request */
+	uint16_t core;			/**< core from the request */
+};
+
 int scheduler_dp_task_init(struct task **task,
 			   const struct sof_uuid_entry *uid,
 			   const struct task_ops *ops,
-			   struct processing_module *mod,
-			   struct vregion *vreg,
-			   uint16_t core,
+			   const struct scheduler_dp_module *dpm,
 			   size_t stack_size,
 			   uint32_t options);
 
