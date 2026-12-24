@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
 /*
- * Testbench copy of SOF src/include/sof/audio/module_adapter/module/generic.h (SOF 193e06469): the API the SOF
+ * Testbench copy of SOF src/include/sof/audio/module_adapter/module/generic.h (SOF dae0dcfb8): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 /*
@@ -488,10 +488,12 @@ int module_adapter_ts_get_op(struct comp_dev *dev, struct timestamp_data *tsd);
 struct module_ext_init_data;
 int module_ext_init_decode(const struct comp_driver *drv, struct module_ext_init_data *ext_data,
 			   struct ipc_config_process *spec);
+struct vregion;
 int module_adapter_init_data(struct comp_dev *dev,
 			     struct module_config *dst,
 			     const struct comp_ipc_config *config,
-			     const void *spec);
+			     const void *spec,
+			     struct vregion *vreg);
 void module_adapter_reset_data(struct module_config *dst);
 void module_adapter_set_params(struct processing_module *mod, struct sof_ipc_stream_params *params);
 int module_adapter_set_state(struct processing_module *mod, struct comp_dev *dev,
