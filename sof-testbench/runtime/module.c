@@ -1031,8 +1031,22 @@ int module_adapter_trigger(struct comp_dev *dev, int cmd)
 	const struct module_interface *ops = dev->drv->adapter_ops;
 	struct processing_module *mod = comp_mod(dev);
 
-	if (ops->trigger)
-		return ops->trigger(mod, cmd);
+	if (ops->trigger) {
+		uint16_t state = dev->state;
+		int ret = ops->trigger(mod, cmd);
+
+		if (ret)
+			return ret;
+
+		/*
+		 * As the SOF module adapter does: set the component state after
+		 * the module trigger operation, unless the module has set it.
+		 */
+		if (dev->state != state)
+			return 0;
+
+		return comp_set_state(dev, cmd);
+	}
 
 	return module_adapter_set_state(mod, dev, cmd);
 }
