@@ -7,7 +7,7 @@
  */
 
 /*
- * Testbench copy of SOF src/include/sof/audio/component.h (SOF 193e06469): the API the SOF
+ * Testbench copy of SOF src/include/sof/audio/component.h (SOF edae121ca): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 
@@ -133,79 +133,40 @@ enum {
  *  @{
  */
 
-/** \brief Retrieves id (-1 = undefined) from the component driver */
-#define trace_comp_drv_get_id(drv_p) (-1)
-
-/** \brief Retrieves subid (-1 = undefined) from the component driver */
-#define trace_comp_drv_get_subid(drv_p) (-1)
-
 /** \brief Retrieves id (pipe id) from the component device */
 #define trace_comp_get_id(comp_p) ((comp_p)->ipc_config.pipeline_id)
 
 /** \brief Retrieves subid (comp id) from the component device */
 #define trace_comp_get_subid(comp_p) ((comp_p)->ipc_config.id)
 
-/** \brief Retrieves trace context from the component driver */
-#define trace_comp_drv_get_tr_ctx(drv_p) ((drv_p)->tctx)
+/* component device level logging, printed by the host trace of sof/trace/trace.h */
 
-/** \brief Retrieves trace context from the component device */
-#define trace_comp_get_tr_ctx(comp_p) (&(comp_p)->tctx)
+#define LOG_ERR_COMP(comp_p, fmt, ...) \
+	_log_message(LOG_LEVEL_CRITICAL, NULL, trace_comp_get_id(comp_p), \
+		     trace_comp_get_subid(comp_p), fmt, ##__VA_ARGS__)
 
-/* class (driver) level (no device object) tracing */
+#define LOG_WRN_COMP(comp_p, fmt, ...) \
+	_log_message(LOG_LEVEL_WARNING, NULL, trace_comp_get_id(comp_p), \
+		     trace_comp_get_subid(comp_p), fmt, ##__VA_ARGS__)
 
-/** \brief Trace error message from component driver (no comp instance) */
-#define comp_cl_err(drv_p, __e, ...)			\
-	trace_dev_err(trace_comp_drv_get_tr_ctx,	\
-		      trace_comp_drv_get_id,		\
-		      trace_comp_drv_get_subid,		\
-		      drv_p,				\
-		      __e, ##__VA_ARGS__)
+#define LOG_INF_COMP(comp_p, fmt, ...) \
+	_log_message(LOG_LEVEL_INFO, NULL, trace_comp_get_id(comp_p), \
+		     trace_comp_get_subid(comp_p), fmt, ##__VA_ARGS__)
 
-/** \brief Trace warning message from component driver (no comp instance) */
-#define comp_cl_warn(drv_p, __e, ...)			\
-	trace_dev_warn(trace_comp_drv_get_tr_ctx,	\
-		       trace_comp_drv_get_id,		\
-		       trace_comp_drv_get_subid,	\
-		       drv_p,				\
-		       __e, ##__VA_ARGS__)
+#define LOG_DBG_COMP(comp_p, fmt, ...) \
+	_log_message(LOG_LEVEL_VERBOSE, NULL, trace_comp_get_id(comp_p), \
+		     trace_comp_get_subid(comp_p), fmt, ##__VA_ARGS__)
 
-/** \brief Trace info message from component driver (no comp instance) */
-#define comp_cl_info(drv_p, __e, ...)			\
-	trace_dev_info(trace_comp_drv_get_tr_ctx,	\
-		       trace_comp_drv_get_id,		\
-		       trace_comp_drv_get_subid,	\
-		       drv_p,				\
-		       __e, ##__VA_ARGS__)
+/* legacy transition aliases, as in SOF */
+#define comp_cl_err(drv_p, __e, ...) tr_err(drv_p, __e, ##__VA_ARGS__)
+#define comp_cl_warn(drv_p, __e, ...) tr_warn(drv_p, __e, ##__VA_ARGS__)
+#define comp_cl_info(drv_p, __e, ...) tr_info(drv_p, __e, ##__VA_ARGS__)
+#define comp_cl_dbg(drv_p, __e, ...) tr_dbg(drv_p, __e, ##__VA_ARGS__)
 
-/** \brief Trace debug message from component driver (no comp instance) */
-#define comp_cl_dbg(drv_p, __e, ...)			\
-	trace_dev_dbg(trace_comp_drv_get_tr_ctx,	\
-		      trace_comp_drv_get_id,		\
-		      trace_comp_drv_get_subid,		\
-		      drv_p,				\
-		      __e, ##__VA_ARGS__)
-
-/* device tracing */
-
-/** \brief Trace error message from component device */
-#define comp_err(comp_p, __e, ...)					\
-	trace_dev_err(trace_comp_get_tr_ctx, trace_comp_get_id,		\
-		      trace_comp_get_subid, comp_p, __e, ##__VA_ARGS__)
-
-/** \brief Trace warning message from component device */
-#define comp_warn(comp_p, __e, ...)					\
-	trace_dev_warn(trace_comp_get_tr_ctx, trace_comp_get_id,	\
-		       trace_comp_get_subid, comp_p, __e, ##__VA_ARGS__)
-
-/** \brief Trace info message from component device */
-#define comp_info(comp_p, __e, ...)					\
-	trace_dev_info(trace_comp_get_tr_ctx, trace_comp_get_id,	\
-		       trace_comp_get_subid, comp_p, __e, ##__VA_ARGS__)
-
-/** \brief Trace debug message from component device */
-#define comp_dbg(comp_p, __e, ...)					\
-	trace_dev_dbg(trace_comp_get_tr_ctx, trace_comp_get_id,		\
-		      trace_comp_get_subid, comp_p, __e, ##__VA_ARGS__)
+#define comp_err(comp_p, __e, ...) LOG_ERR_COMP(comp_p, __e, ##__VA_ARGS__)
+#define comp_warn(comp_p, __e, ...) LOG_WRN_COMP(comp_p, __e, ##__VA_ARGS__)
+#define comp_info(comp_p, __e, ...) LOG_INF_COMP(comp_p, __e, ##__VA_ARGS__)
+#define comp_dbg(comp_p, __e, ...) LOG_DBG_COMP(comp_p, __e, ##__VA_ARGS__)
 
 #define comp_perf_info(pcd, comp_p)					\
 	comp_info(comp_p, "perf comp_copy peak plat %u cpu %u",		\
@@ -481,7 +442,7 @@ struct comp_ops {
 	uint64_t (*get_total_data_processed)(struct comp_dev *dev, uint32_t stream_no, bool input);
 };
 
-#define SOF_DRV_UID_NAME(drv) (drv)->tctx->uuid_p
+#define SOF_DRV_UID_NAME(drv) (drv)->uid
 
 /**
  * Audio component base driver "class"
@@ -490,7 +451,6 @@ struct comp_ops {
 struct comp_driver {
 	uint32_t type;					/**< SOF_COMP_ for driver */
 	const struct sof_uuid *uid;			/**< Address to UUID value */
-	struct tr_ctx *tctx;				/**< Pointer to trace context */
 	struct comp_ops ops;				/**< component operations */
 	const struct module_interface *adapter_ops;	/**< module specific operations.
 							  * Intended to replace the ops field.
@@ -556,7 +516,6 @@ struct comp_dev {
 	uint32_t priority;	/**< Component processing priority */
 	bool is_shared;		/**< True if component is shared across cores */
 	struct comp_ipc_config ipc_config;	/**< Component IPC configuration */
-	struct tr_ctx tctx;	/**< Trace settings */
 
 	/* common runtime configuration for downstream/upstream */
 	uint32_t direction;	/**< Stream direction (enum sof_ipc_stream_direction) */
@@ -757,8 +716,6 @@ static inline void comp_init(const struct comp_driver *drv,
 	dev->state = COMP_STATE_INIT;
 	list_init(&dev->bsink_list);
 	list_init(&dev->bsource_list);
-	memcpy_s(&dev->tctx, sizeof(dev->tctx),
-		 trace_comp_drv_get_tr_ctx(dev->drv), sizeof(struct tr_ctx));
 }
 
 /**

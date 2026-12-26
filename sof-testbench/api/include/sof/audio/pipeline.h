@@ -6,7 +6,7 @@
  */
 
 /*
- * Testbench copy of SOF src/include/sof/audio/pipeline.h (SOF dae0dcfb8): the API the SOF
+ * Testbench copy of SOF src/include/sof/audio/pipeline.h (SOF edae121ca): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 
@@ -91,7 +91,6 @@ struct pipeline {
 	/* runtime status */
 	int32_t xrun_bytes;		/**< Last xrun length in bytes */
 	uint32_t status;		/**< Pipeline status flags */
-	struct tr_ctx tctx;		/**< Trace settings */
 
 	/* scheduling */
 	struct task *trigger_task;	/**< IPC4 pipeline trigger task */
