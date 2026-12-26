@@ -7,6 +7,7 @@ __pycache__/
 build/
 build_*/
 sof-testbench/profile/
+sof-probes/target/
 dist/
 *.egg-info/
 .eggs/

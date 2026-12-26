@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-3-Clause
+[package]
+name = "sof-probes"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Splits a SOF probes extraction stream into one file per buffer"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
