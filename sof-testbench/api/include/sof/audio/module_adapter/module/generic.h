@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
 /*
- * Testbench copy of SOF src/include/sof/audio/module_adapter/module/generic.h (SOF dae0dcfb8): the API the SOF
+ * Testbench copy of SOF src/include/sof/audio/module_adapter/module/generic.h (SOF edae121ca): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 /*
@@ -30,9 +30,6 @@
 
 #define IPC_MOD_CMD(v)
 
-/* Zephyr's tr_*() macros ignore the trace context, no need to store it */
-#define SET_MODULE_ADAPTER_TCTX(tr) .tctx = &(tr),
-
 /*
  * \brief Macro to declare a module adapter component.
  * \param adapter - name of the module.
@@ -47,7 +44,6 @@
 static const struct comp_driver comp_##adapter##_module = { \
 	.type = SOF_COMP_MODULE_ADAPTER, \
 	.uid = SOF_RT_UUID(uuid), \
-	SET_MODULE_ADAPTER_TCTX(tr) \
 	.ops = { \
 		.create = module_adapter_new, \
 		.prepare = module_adapter_prepare, \

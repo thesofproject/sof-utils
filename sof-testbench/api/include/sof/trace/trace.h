@@ -9,9 +9,12 @@
  */
 
 /*
- * Testbench copy of SOF src/include/sof/trace/trace.h (and trace-host.h),
- * from SOF dae0dcfb8: the same API, a host implementation that prints the
- * trace messages to stderr up to the testbench trace level.
+ * Testbench copy of SOF src/include/sof/trace/trace.h (SOF edae121ca): the same
+ * API, a host implementation that prints the trace messages to stderr up to the
+ * testbench trace level. The LOG_*_COMP, LOG_*_PIPE and
+ * LOG_*_BUF macros of the component, pipeline and buffer copies use it too.
+ *
+ * Testbench-only: _log_message, host_trace_level (the host implementation)
  */
 
 #ifndef __SOF_TRACE_TRACE_H__
@@ -53,20 +56,6 @@ do {										\
 			##__VA_ARGS__);						\
 	}									\
 } while (0)
-
-/* tracing from a device: component, pipeline, buffer */
-#define trace_dev_err(get_ctx_m, get_id_m, get_subid_m, dev, fmt, ...)	\
-	_log_message(LOG_LEVEL_CRITICAL, get_ctx_m(dev), get_id_m(dev),	\
-		     get_subid_m(dev), fmt, ##__VA_ARGS__)
-#define trace_dev_warn(get_ctx_m, get_id_m, get_subid_m, dev, fmt, ...)	\
-	_log_message(LOG_LEVEL_WARNING, get_ctx_m(dev), get_id_m(dev),	\
-		     get_subid_m(dev), fmt, ##__VA_ARGS__)
-#define trace_dev_info(get_ctx_m, get_id_m, get_subid_m, dev, fmt, ...)	\
-	_log_message(LOG_LEVEL_INFO, get_ctx_m(dev), get_id_m(dev),	\
-		     get_subid_m(dev), fmt, ##__VA_ARGS__)
-#define trace_dev_dbg(get_ctx_m, get_id_m, get_subid_m, dev, fmt, ...)	\
-	_log_message(LOG_LEVEL_VERBOSE, get_ctx_m(dev), get_id_m(dev),	\
-		     get_subid_m(dev), fmt, ##__VA_ARGS__)
 
 /* tracing from the infrastructure */
 #define tr_err(ctx, fmt, ...) \

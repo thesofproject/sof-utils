@@ -6,7 +6,7 @@
  */
 
 /*
- * Testbench copy of SOF src/include/sof/audio/buffer.h (SOF 193e06469): the API the SOF
+ * Testbench copy of SOF src/include/sof/audio/buffer.h (SOF edae121ca): the API the SOF
  * modules use, without the firmware internals. Keep it in step with SOF.
  */
 
@@ -57,32 +57,27 @@ extern struct tr_ctx buffer_tr;
 /** \brief Retrieves subid (comp id) from the buffer */
 #define buf_get_id(buf_ptr) ((buf_ptr)->stream.runtime_stream_params.id)
 
-/** \brief Retrieves trace context from the buffer */
-#define trace_buf_get_tr_ctx(buf_ptr) (&(buf_ptr)->tctx)
+#define LOG_ERR_BUF(buf_ptr, fmt, ...) \
+	_log_message(LOG_LEVEL_CRITICAL, NULL, buffer_pipeline_id(buf_ptr), \
+		     buf_get_id(buf_ptr), fmt, ##__VA_ARGS__)
 
-/** \brief Trace error message from buffer */
-#define buf_err(buf_ptr, __e, ...)						\
-	trace_dev_err(trace_buf_get_tr_ctx, buffer_pipeline_id,			\
-		      buf_get_id,					\
-		      (__sparse_force const struct comp_buffer *)buf_ptr,	\
-		      __e, ##__VA_ARGS__)
+#define LOG_WRN_BUF(buf_ptr, fmt, ...) \
+	_log_message(LOG_LEVEL_WARNING, NULL, buffer_pipeline_id(buf_ptr), \
+		     buf_get_id(buf_ptr), fmt, ##__VA_ARGS__)
 
-/** \brief Trace warning message from buffer */
-#define buf_warn(buf_ptr, __e, ...)						\
-	trace_dev_warn(trace_buf_get_tr_ctx, buffer_pipeline_id,			\
-		       buf_get_id,					\
-		       (__sparse_force const struct comp_buffer *)buf_ptr,	\
-		        __e, ##__VA_ARGS__)
+#define LOG_INF_BUF(buf_ptr, fmt, ...) \
+	_log_message(LOG_LEVEL_INFO, NULL, buffer_pipeline_id(buf_ptr), \
+		     buf_get_id(buf_ptr), fmt, ##__VA_ARGS__)
 
-/** \brief Trace info message from buffer */
-#define buf_info(buf_ptr, __e, ...)						\
-	trace_dev_info(trace_buf_get_tr_ctx, buffer_pipeline_id,			\
-		       buf_get_id,					\
-		       (__sparse_force const struct comp_buffer *)buf_ptr,	\
-		       __e, ##__VA_ARGS__)
+#define LOG_DBG_BUF(buf_ptr, fmt, ...) \
+	_log_message(LOG_LEVEL_VERBOSE, NULL, buffer_pipeline_id(buf_ptr), \
+		     buf_get_id(buf_ptr), fmt, ##__VA_ARGS__)
 
-/** \brief Trace debug message from buffer */
-#define buf_dbg(buf_ptr, __e, ...)
+/* legacy transition aliases, as in SOF */
+#define buf_err(buf_ptr, __e, ...) LOG_ERR_BUF(buf_ptr, __e, ##__VA_ARGS__)
+#define buf_warn(buf_ptr, __e, ...) LOG_WRN_BUF(buf_ptr, __e, ##__VA_ARGS__)
+#define buf_info(buf_ptr, __e, ...) LOG_INF_BUF(buf_ptr, __e, ##__VA_ARGS__)
+#define buf_dbg(buf_ptr, __e, ...) LOG_DBG_BUF(buf_ptr, __e, ##__VA_ARGS__)
 
 /** @}*/
 
@@ -128,8 +123,6 @@ struct comp_buffer {
 	/* configuration */
 	uint32_t flags;				/**< Buffer flags */
 	uint32_t core;				/**< DSP core ID managing this buffer */
-
-	struct tr_ctx tctx;			/**< Trace context */
 
 	/* connected components */
 	struct comp_dev *source;		/**< Source component feeding this buffer */
