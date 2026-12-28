@@ -65,6 +65,9 @@ parse_args() {
 }
 
 resolve_tb_bin() {
+	if [[ -z "${TB_BIN:-}" && -n "${TESTBENCH_BIN:-}" ]]; then
+		TB_BIN="${TESTBENCH_BIN}"
+	fi
 	if [[ -n "${TB_BIN:-}" && -x "${TB_BIN}" ]]; then
 		echo "${TB_BIN}"
 		return
@@ -83,6 +86,9 @@ resolve_tb_bin() {
 }
 
 resolve_tplg_dir() {
+	if [[ -z "${TPLG_DIR:-}" && -n "${SOF_TPLG_DIR:-}" ]]; then
+		TPLG_DIR="${SOF_TPLG_DIR}"
+	fi
 	if [[ -n "${TPLG_DIR:-}" && -d "${TPLG_DIR}/development" ]]; then
 		echo "${TPLG_DIR}"
 		return
