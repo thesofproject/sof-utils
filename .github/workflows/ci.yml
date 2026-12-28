@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           for test_dir in */tests; do
-            if [ -d "$test_dir" ]; then
+            if compgen -G "$test_dir/test_*.py" >/dev/null; then
               tool_dir="${test_dir%/tests}"
               echo "==> Running unit tests in ${tool_dir}"
               (cd "$tool_dir" && xvfb-run -a python3 -B -m unittest discover -s tests -v)
