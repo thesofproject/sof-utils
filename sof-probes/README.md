@@ -11,6 +11,8 @@ cargo build --release
 cargo test
 ```
 
+`make` at the top level builds it too, and skips it when `cargo` is missing.
+
 Parse a capture, with a JSON summary on standard output:
 
 ```bash

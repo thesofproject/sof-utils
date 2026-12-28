@@ -16,6 +16,7 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  cmake
+BuildRequires:  cargo
 BuildRequires:  python3
 # make all runs the sof-eq unit tests
 BuildRequires:  python3-numpy
@@ -36,6 +37,7 @@ Sound Open Firmware (SOF) ecosystem:
 - sof-ucm: GTK4 End-to-End Audio Pipeline Visualizer & ALSA UCM2 Editor
 - sof-eq: Speaker Response Measurement & ALSA UCM2 EQ Blob Generator
 - sof-top: GTK4 Live DSP Resource, Memory (SRAM + DRAM) & Task Monitor
+- sof-probes: Probes Extraction Stream Parser
 - sof-remote-server & sof-remote: TCP Telemetry & Control Daemon and CLI for DUTs
 - sof-testbench4 & sof-tb-ctl: Multi-core LL/DP Host DSP Simulator & Control CLI
 - sof-tplg-parser: ALSA Topology (.tplg) IPC3/IPC4 Parser Library
@@ -63,6 +65,7 @@ rm -rf %{buildroot}
 %{_bindir}/sof-eq
 %{_bindir}/sof-top
 %{_bindir}/sof-top-cli
+%{_bindir}/sof-probes
 %{_bindir}/sof_remote_server
 %{_bindir}/sof-remote-server
 %{_bindir}/sof-remote

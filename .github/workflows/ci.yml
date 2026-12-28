@@ -295,7 +295,8 @@ jobs:
           set -euo pipefail
           sudo dpkg -i dist/sof-utils_*.deb
           dpkg -s sof-utils
-          for bin in sof-builder sof-ucm sof-eq sof-top sof-top-cli sof_remote_server sof-remote; do
+          for bin in sof-builder sof-ucm sof-eq sof-top sof-top-cli sof-probes \
+            sof_remote_server sof-remote; do
             test -x "/usr/bin/${bin}"
           done
           test -L /usr/bin/sof-remote-server
@@ -306,13 +307,14 @@ jobs:
             /usr/bin/sof-eq --help >/dev/null
             /usr/bin/sof-top --help >/dev/null
             /usr/bin/sof-top-cli --help >/dev/null
+            /usr/bin/sof-probes -h >/dev/null
             (/usr/bin/sof-remote -h 2>&1 || true) | grep -q "Usage:"
             (/usr/bin/sof_remote_server -h 2>&1 || true) | grep -q "Usage:"
           )
           desktop-file-validate /usr/share/applications/org.thesofproject.Sof*.desktop
           sudo dpkg -r sof-utils
-          for bin in sof-builder sof-ucm sof-eq sof-top sof-top-cli sof_remote_server \
-            sof-remote-server sof-remote; do
+          for bin in sof-builder sof-ucm sof-eq sof-top sof-top-cli sof-probes \
+            sof_remote_server sof-remote-server sof-remote; do
             test ! -e "/usr/bin/${bin}"
             test ! -L "/usr/bin/${bin}"
           done

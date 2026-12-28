@@ -7,6 +7,7 @@ This document outlines the rules AI agents must follow when checking out branche
 * `sof-builder/` — GTK4 Topology2 visual graph editor, IPC4 `.tplg` compiler, and testbench studio (Python / GTK4).
 * `sof-ucm/` — GTK4 end-to-end audio pipeline visualizer and ALSA UCM2 editor (Python / GTK4, with `tests/`).
 * `sof-top/` — GTK4 live DSP resource, SRAM/DRAM memory, and task monitor plus `sof-top-cli` (Python / GTK4).
+* `sof-probes/` — Probes extraction stream parser (Rust, no crates and no unsafe code).
 * `sof-remote-server/` — C TCP telemetry and control daemon (`sof_remote_server`) and CLI (`sof-remote`) for Linux (ALSA) and Android (Bionic / `NO_ALSA` / TinyALSA / TinyCompress).
 * `sof-testbench/` — Multi-core LL/DP host DSP simulator (`sof-testbench4`), `sof-tb-ctl`, host runtime (`arch/host/`, `platform/library/`), and 5-tier test suite (`run_test_suite.sh`).
 * `sof-tplg-parser/` — ALSA topology (`.tplg`) IPC3/IPC4 parser library (`libsof_tplg_parser.a`).

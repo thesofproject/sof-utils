@@ -3,7 +3,7 @@ Section: sound
 Priority: optional
 Maintainer: Liam Girdwood <liam.r.girdwood@intel.com>
 Build-Depends: debhelper-compat (= 13), build-essential, cmake, python3, libasound2-dev,
- python3-numpy, python3-scipy, python3-cairo
+ python3-numpy, python3-scipy, python3-cairo, cargo
 Standards-Version: 4.6.2
 Homepage: https://github.com/thesofproject/sof-utils
 
@@ -16,6 +16,7 @@ Description: Sound Open Firmware (SOF) Utilities, GTK4 Tools, Remote Server & Te
   * sof-builder: GTK4 Topology2 Visual Graph Editor, IPC4 Compiler & Testbench Studio
   * sof-eq: Speaker Response Measurement & ALSA UCM2 EQ Blob Generator
   * sof-top: GTK4 Live DSP Resource, Memory (SRAM + DRAM) & Task Monitor
+  * sof-probes: Probes Extraction Stream Parser
   * sof_remote_server & sof-remote: TCP Telemetry & Control Daemon and CLI for DUTs
   * sof-testbench4 & sof-tb-ctl: Multi-core LL/DP Host DSP Simulator & Control CLI
   * sof-tplg-parser: ALSA Topology (.tplg) IPC3/IPC4 Parser Library
