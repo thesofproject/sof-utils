@@ -3,6 +3,7 @@
 #
 # Core CI checks for sof-utils:
 #   - python-tools          : py_compile, unittest suites, wheel install & CLI/import smoke tests
+#   - sof-probes            : cargo fmt, clippy and tests
 #   - remote-server-linux   : GCC & Clang builds via Make, CMake, and -DNO_ALSA check
 #   - remote-server-android : Android NDK cross-compilation (arm64-v8a & x86_64)
 #   - packaging             : .deb & .rpm build, DESTDIR install/uninstall, dpkg install/remove
@@ -120,6 +121,25 @@ jobs:
           set -euo pipefail
           find . -maxdepth 3 -name '*.desktop' -print0 \
             | xargs -0 -r desktop-file-validate
+
+  sof-probes:
+    name: sof-probes (Rust)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the format, lint and test
+        working-directory: sof-probes
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          make check
 
   remote-server-linux:
     name: Remote Server Linux (${{ matrix.compiler }})
