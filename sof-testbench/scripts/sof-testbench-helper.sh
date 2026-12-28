@@ -128,17 +128,38 @@ fi
 TB4="$TESTBENCH_DIR/build_testbench/install/bin/sof-testbench4"
 XTB4="$TESTBENCH_DIR/build_xt_testbench/sof-testbench4"
 XTB4_SETUP="$TESTBENCH_DIR/build_xt_testbench/xtrun_env.sh"
+
+TPLG_BUILD_DIR="${SOF_TPLG_DIR:-}"
+if [ -z "$TPLG_BUILD_DIR" ]; then
+    _west_tplg=""
+    if command -v west >/dev/null 2>&1; then
+        _west_tplg=$(cd "$TESTBENCH_DIR" && west list -f "{abspath}" sof-topologies 2>/dev/null || true)
+    fi
+    for _cand in \
+        "${SOF_TOPOLOGIES_DIR:+${SOF_TOPOLOGIES_DIR}/build/topology2}" \
+        "${_west_tplg:+${_west_tplg}/build/topology2}" \
+        "$SOF_WORKSPACE/sof-topologies/build/topology2" \
+        "$TESTBENCH_DIR/../../sof-topologies/build/topology2" \
+        "$SOF_WORKSPACE/sof/tools/build_tools/topology/topology2"; do
+        if [ -n "$_cand" ] && [ -d "$_cand" ]; then
+            TPLG_BUILD_DIR="$_cand"
+            break
+        fi
+    done
+    TPLG_BUILD_DIR="${TPLG_BUILD_DIR:-$SOF_WORKSPACE/sof-topologies/build/topology2}"
+fi
+
 if [ -z "$TPLG0" ]; then
-    TPLG="$SOF_WORKSPACE/sof/tools/build_tools/topology/topology2/development/sof-hda-benchmark-${MODULE}${BITS}.tplg"
+    TPLG="$TPLG_BUILD_DIR/development/sof-hda-benchmark-${MODULE}${BITS}.tplg"
 else
-    TPLG="$SOF_WORKSPACE/sof/tools/build_tools/topology/topology2/$TPLG0"
+    TPLG="$TPLG_BUILD_DIR/$TPLG0"
 fi
 FMT="S${BITS}_LE"
 OPTS="-r $RATE_IN -R $RATE_OUT -c $CHANNELS_IN -c $CHANNELS_OUT -b $FMT -p $PIPELINES -t $TPLG -i $INFILE1 -o $OUTFILE1"
 
 if [ ! -f "$TPLG" ]; then
     echo "Error: Topology $TPLG is not found"
-    echo "Build with $SOF_WORKSPACE/sof/scripts/build-tools.sh -Y"
+    echo "Build with $SOF_WORKSPACE/sof-topologies/scripts/build-topology.sh -2"
     exit 1
 fi
 

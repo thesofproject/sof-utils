@@ -89,11 +89,11 @@ fi
 if [[ -z "${TPLG_DIR:-}" ]]; then
 	for _tplg_cand in \
 		"${TPLG_REPO:+${TPLG_REPO}/build/topology2}" \
+		"${SOF_TOP}/../sof-topologies/build/topology2" \
+		"${SOF_TOP}/../sof-topology/build/topology2" \
 		"${SCRIPT_DIR}/build/topology/topology2" \
 		"${SCRIPT_DIR}/../build/sof-testbench/topology/topology2" \
-		"${SOF_TOP}/tools/build_tools/topology/topology2" \
-		"${SOF_TOP}/../sof-topologies/build/topology2" \
-		"${SOF_TOP}/../sof-topology/build/topology2"; do
+		"${SOF_TOP}/tools/build_tools/topology/topology2"; do
 		if [[ -n "${_tplg_cand}" && -d "${_tplg_cand}/development" ]]; then
 			TPLG_DIR="$(cd "${_tplg_cand}" && pwd)"
 			break
@@ -103,7 +103,7 @@ if [[ -z "${TPLG_DIR:-}" ]]; then
 		if [[ -n "${TPLG_REPO}" ]]; then
 			TPLG_DIR="${TPLG_REPO}/build/topology2"
 		else
-			TPLG_DIR="${SOF_TOP}/tools/build_tools/topology/topology2"
+			TPLG_DIR="${SOF_TOP}/../sof-topologies/build/topology2"
 		fi
 	fi
 fi
