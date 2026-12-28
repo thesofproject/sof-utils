@@ -28,6 +28,23 @@ crecord -c <card> -d <device> <options> | sof-probes
 
 Print firmware logs sent through probes with `-l`.
 
+### Android devices, over ADB
+
+Parse a capture made on the device:
+
+```bash
+adb pull /data/local/tmp/capture.bin
+sof-probes -p capture.bin
+```
+
+Parse a live capture, without a file on the device. Use `exec-out`, which
+does not change the binary data, and drop the messages of the recorder, which
+ADB would mix with it:
+
+```bash
+adb exec-out "crecord -c <card> -d <device> <options> 2>/dev/null" | sof-probes
+```
+
 ## Differences from `tools/probes` in the SOF repository
 
 The options `-p`, `-l` and `-h` and the output files are the same, except:
