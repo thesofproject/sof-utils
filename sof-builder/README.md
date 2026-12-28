@@ -98,7 +98,7 @@ sudo pacman -S \
 
 ### Option A: Run Directly from Checkout (Using System `python3-gi`)
 ```bash
-./sof-builder /path/to/sof/tools/topology/topology2
+./sof-builder /path/to/sof-topologies/topology2
 ```
 
 ### Option B: Install via `pip`
@@ -112,7 +112,7 @@ pip install -r requirements.txt
 pip install -e .
 
 # Launch from anywhere:
-sof-builder /path/to/sof/tools/topology/topology2
+sof-builder /path/to/sof-topologies/topology2
 ```
 
 ---

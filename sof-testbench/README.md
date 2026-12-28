@@ -196,8 +196,9 @@ workspace. The testbench builds the modules of that SOF tree; set `SOF_SRC_DIR`
 to use another one.
 
 ```
+cd $SOF_WORKSPACE/sof-topologies
+./scripts/build-topology.sh -2
 cd $SOF_WORKSPACE/sof
-scripts/build-tools.sh
 ../sof-utils/sof-testbench/scripts/rebuild-testbench.sh
 TESTBENCH_BIN=../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 \
    scripts/host-testbench.sh
@@ -219,7 +220,7 @@ and dai pipeline 2. Therefore the command line has option -p 1,2.
 cd $SOF_WORKSPACE/sof
 sox --encoding signed-integer /usr/share/sounds/alsa/Front_Left.wav -L -r 48000 -c 2 -b 32 in.raw
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE \
-  -p 1,2 -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-eqiir32.tplg \
+  -p 1,2 -t ../sof-topologies/build/topology2/development/sof-hda-benchmark-eqiir32.tplg \
   -i in.raw -o out.raw
 sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
 aplay out.wav
@@ -235,27 +236,27 @@ files separated with comma. Use e.g. -i i1.raw,i2.raw
 ```
 # 1-to-2 Fan-Out (2-way Crossover across pipelines 1, 101, 102)
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-  -t tools/build_tools/topology/topology2/development/sof-tgl-nocodec-crossover-2way.tplg \
+  -t ../sof-topologies/build/topology2/development/sof-tgl-nocodec-crossover-2way.tplg \
   -p 1,101,102 -i in.raw -o out_sink1.raw,out_sink2.raw
 
 # 2-to-1 Fan-In (Google RTC AEC capture + playback reference across pipelines 7, 8, 12)
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 16000 -R 16000 -c 2 -n 2 -b S16_LE \
-  -t tools/build_tools/topology/topology2/development/sof-tgl-nocodec-rtcaec.tplg \
+  -t ../sof-topologies/build/topology2/development/sof-tgl-nocodec-rtcaec.tplg \
   -p 7,8,12 -i mic_in.raw,ref_in.raw -o aec_out.raw
 
 # Multiple DP Modules in Dedicated Threads (Playback + Capture Phase Vocoder)
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-  -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-phase_vocoder32.tplg \
+  -t ../sof-topologies/build/topology2/development/sof-hda-benchmark-phase_vocoder32.tplg \
   -p 1,2,3,4 -i pb_in.raw,cap_in.raw -o pb_out.raw,cap_out.raw
 
 # Multi-Core LL & Cross-Core DP Execution (Core 0 Capture LL, Core 1 DP SRC threads, Core 2 Playback/Capture LL)
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-  -t tools/build_tools/topology/topology2/development/sof-mtl-nocodec-dp-core-test.tplg \
+  -t ../sof-topologies/build/topology2/development/sof-mtl-nocodec-dp-core-test.tplg \
   -p 5,6,7,8,11,12 -i pb_in.raw,cap1_in.raw,cap2_in.raw -o pb_out.raw,cap1_out.raw,cap2_out.raw
 
 # Interactive Remote Server Mode (connect with sof-remote or tools/softop/softop.py)
 ../sof-utils/sof-testbench/build_testbench/sof-testbench4 \
-  -t tools/build_tools/topology/topology2/target/sof-ipc4-tplg/sof-hda-generic.tplg \
+  -t ../sof-topologies/build/topology2/target/sof-ipc4-tplg/sof-hda-generic.tplg \
   -p 1,2 -S 9998 -W
 
 # In another terminal, query and control testbench over TCP:
@@ -330,7 +331,7 @@ and check the impact to processed signal with next commands:
 sox -n --encoding signed-integer -L -r 48000 -c 2 -b 32 in.raw synth 3 sine 997 norm -3
 
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE   -p 1,2 \
- -t tools/build_tools/topology/topology2/production/sof-hda-generic.tplg \
+ -t ../sof-topologies/build/topology2/production/sof-hda-generic.tplg \
 -i in.raw -o out.raw -s controls.sh
 
 sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
@@ -365,7 +366,7 @@ sof-ctl -c name='Post Mixer Analog Playback IIR Eq bytes' -s tools/ctl/ipc4/eq_i
 sox -n --encoding signed-integer -L -r 48000 -c 2 -b 32 in.raw synth 5 pinknoise norm -20
 
 ../sof-utils/sof-testbench/build_testbench/install/bin/sof-testbench4 -r 48000 -c 2 -b S32_LE -p 1,2 \
- -t tools/build_tools/topology/topology2/production/sof-hda-generic.tplg \
+ -t ../sof-topologies/build/topology2/production/sof-hda-generic.tplg \
  -i in.raw -o out.raw -s controls.sh
 
 sox --encoding signed-integer -L -r 48000 -c 2 -b 32 out.raw out.wav
@@ -510,7 +511,7 @@ option --profile. Note that this is a lot slower than native run. An
 sox --encoding signed-integer /usr/share/sounds/alsa/Noise.wav -L -r 48000 -c 2 -b 32 in.raw trim 0.0 1.0
 $XTENSA_PATH/xt-run --profile=profile.out ../sof-utils/sof-testbench/build_xt_testbench/sof-testbench4 \
    -r 48000 -R 48000 -c 2 -n 2 -b S32_LE \
-   -t tools/build_tools/topology/topology2/development/sof-hda-benchmark-drc32.tplg \
+   -t ../sof-topologies/build/topology2/development/sof-hda-benchmark-drc32.tplg \
    -i in.raw -o out.raw 2> trace.txt
 ```
 

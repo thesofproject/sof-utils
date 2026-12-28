@@ -85,11 +85,11 @@ pip install -r sof-builder/requirements.txt
 
 ```bash
 # Run directly:
-./sof-builder/sof-builder /path/to/sof/tools/topology/topology2
+./sof-builder/sof-builder /path/to/sof-topologies/topology2
 
 # Or install as a Python CLI package:
 pip install -e ./sof-builder
-sof-builder /path/to/sof/tools/topology/topology2
+sof-builder /path/to/sof-topologies/topology2
 ```
 
 See [`sof-builder/README.md`](sof-builder/README.md) for full documentation, environment variables (`SOF_ROOT`, `SOF_TOPOLOGY2_DIR`, `SOF_TESTBENCH_BIN`, `ALSATPLG`), and feature guides.
