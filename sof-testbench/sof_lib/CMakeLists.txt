@@ -63,6 +63,7 @@ set(CONFIG_H_PATH ${GENERATED_DIRECTORY}/include/autoconfig.h CACHE
 set(VERSION_H_PATH ${GENERATED_DIRECTORY}/include/sof_versions.h)
 
 set(TESTBENCH_KCONFIG "${CMAKE_CURRENT_LIST_DIR}/Kconfig")
+set(TESTBENCH_KCONFIG_DIR "${SOF_UTILS_TESTBENCH_DIR}/kconfig")
 
 # Use sof-utils's local library_defconfig by default
 if(NOT INIT_CONFIG_found)
@@ -94,7 +95,7 @@ execute_process(
 		srctree=${SOF_SRC_DIR}
 		CC_VERSION_TEXT=${CC_VERSION_TEXT}
 		ARCH=${ARCH}
-		${PYTHON3} ${SOF_SRC_DIR}/scripts/kconfig/genconfig.py
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/genconfig.py
 		--config-out=${DOT_CONFIG_PATH}
 		--header-path ${CONFIG_H_PATH}
 		${TESTBENCH_KCONFIG}
@@ -114,7 +115,7 @@ add_custom_command(
 		srctree=${SOF_SRC_DIR}
 		CC_VERSION_TEXT=${CC_VERSION_TEXT}
 		ARCH=${ARCH}
-		${PYTHON3} ${SOF_SRC_DIR}/scripts/kconfig/genconfig.py
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/genconfig.py
 		--header-path ${CONFIG_H_PATH}
 		${TESTBENCH_KCONFIG}
 	DEPENDS ${DOT_CONFIG_PATH} ${TESTBENCH_KCONFIG}
@@ -124,6 +125,74 @@ add_custom_command(
 	USES_TERMINAL
 )
 add_custom_target(genconfig DEPENDS ${CONFIG_H_PATH})
+
+add_custom_target(
+	menuconfig
+	COMMAND ${CMAKE_COMMAND} -E env
+		srctree=${SOF_SRC_DIR}
+		CC_VERSION_TEXT=${CC_VERSION_TEXT}
+		ARCH=${ARCH}
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/menuconfig.py
+		${TESTBENCH_KCONFIG}
+	WORKING_DIRECTORY ${GENERATED_DIRECTORY}
+	VERBATIM
+	USES_TERMINAL
+)
+
+add_custom_target(
+	overrideconfig
+	COMMAND ${CMAKE_COMMAND} -E env
+		srctree=${SOF_SRC_DIR}
+		CC_VERSION_TEXT=${CC_VERSION_TEXT}
+		ARCH=${ARCH}
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/overrideconfig.py
+		${TESTBENCH_KCONFIG}
+		${PROJECT_BINARY_DIR}/override.config
+	WORKING_DIRECTORY ${GENERATED_DIRECTORY}
+	VERBATIM
+	USES_TERMINAL
+)
+
+add_custom_target(
+	olddefconfig
+	COMMAND ${CMAKE_COMMAND} -E env
+		srctree=${SOF_SRC_DIR}
+		CC_VERSION_TEXT=${CC_VERSION_TEXT}
+		ARCH=${ARCH}
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/olddefconfig.py
+		${TESTBENCH_KCONFIG}
+	WORKING_DIRECTORY ${GENERATED_DIRECTORY}
+	VERBATIM
+	USES_TERMINAL
+)
+
+add_custom_target(
+	alldefconfig
+	COMMAND ${CMAKE_COMMAND} -E env
+		srctree=${SOF_SRC_DIR}
+		CC_VERSION_TEXT=${CC_VERSION_TEXT}
+		ARCH=${ARCH}
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/alldefconfig.py
+		${TESTBENCH_KCONFIG}
+	WORKING_DIRECTORY ${GENERATED_DIRECTORY}
+	VERBATIM
+	USES_TERMINAL
+)
+
+add_custom_target(
+	savedefconfig
+	COMMAND ${CMAKE_COMMAND} -E env
+		srctree=${SOF_SRC_DIR}
+		CC_VERSION_TEXT=${CC_VERSION_TEXT}
+		ARCH=${ARCH}
+		${PYTHON3} ${TESTBENCH_KCONFIG_DIR}/savedefconfig.py
+		${TESTBENCH_KCONFIG}
+		${PROJECT_BINARY_DIR}/defconfig
+	WORKING_DIRECTORY ${GENERATED_DIRECTORY}
+	COMMENT "Saving minimal configuration to: ${PROJECT_BINARY_DIR}/defconfig"
+	VERBATIM
+	USES_TERMINAL
+)
 
 set_property(DIRECTORY APPEND
 	PROPERTY CMAKE_CONFIGURE_DEPENDS ${DOT_CONFIG_PATH} ${TESTBENCH_KCONFIG})

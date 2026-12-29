@@ -481,7 +481,7 @@ the end. A simple pass/fail criteria is used to report a verdict of
 the test run.
 
 ```
-cd $SOF_WORKSPACE/sof/tools/test/audio
+cd $SOF_WORKSPACE/sof-utils/sof-testbench/audio_tests
 octave -q --eval "pkg load signal io; [n_fail]=process_test('eq-iir', 32, 32, 48000, 1, 1); input('Press ENTER'); exit(n_fail)"
 ```
 

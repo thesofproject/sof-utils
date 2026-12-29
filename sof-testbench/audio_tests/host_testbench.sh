@@ -22,6 +22,20 @@ fi
 
 # Resolve TPLG_DIR early so standalone runs without compiled topologies skip cleanly
 # unless REQUIRE_TOPOLOGIES=1 is set.
+if [[ -z "${TPLG_DIR:-}" && -n "${SOF_TPLG_DIR:-}" ]]; then
+	export TPLG_DIR="${SOF_TPLG_DIR}"
+fi
+if [[ -n "${TPLG_DIR:-}" && -d "${TPLG_DIR}" ]]; then
+	export TPLG_DIR
+	TPLG_DIR="$(cd "${TPLG_DIR}" && pwd)"
+fi
+if [[ -z "${TB_BIN:-}" && -n "${TESTBENCH_BIN:-}" ]]; then
+	export TB_BIN="${TESTBENCH_BIN}"
+fi
+if [[ -n "${TB_BIN:-}" && -x "${TB_BIN}" ]]; then
+	export TB_BIN
+	TB_BIN="$(cd "$(dirname "${TB_BIN}")" && pwd)/$(basename "${TB_BIN}")"
+fi
 if [[ -z "${TPLG_DIR:-}" ]]; then
 	if [[ -n "${SOF_TOPOLOGIES_DIR:-}" && -d "${SOF_TOPOLOGIES_DIR}/build/topology2/development" ]]; then
 		export TPLG_DIR="${SOF_TOPOLOGIES_DIR}/build/topology2"

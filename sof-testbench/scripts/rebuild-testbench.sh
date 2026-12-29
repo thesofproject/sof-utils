@@ -79,9 +79,9 @@ setup_xtensa_tools_build()
 
     # Get compiler version for platform
 
-    # the toolchain and core of the platform, from SOF
+    # the toolchain and core of the platform
     # shellcheck source=/dev/null
-    source "$SOF_SRC_DIR/scripts/set_xtensa_params.sh" "$BUILD_PLATFORM"
+    source "$SCRIPT_DIR/set_xtensa_params.sh" "$BUILD_PLATFORM"
 
     test -n "${TOOLCHAIN_VER}" ||
         die "Illegal platform $BUILD_PLATFORM, no TOOLCHAIN_VER found.\n"
