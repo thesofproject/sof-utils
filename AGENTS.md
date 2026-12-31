@@ -7,6 +7,7 @@ This document outlines the rules AI agents must follow when checking out branche
 * `sof-builder/` — GTK4 Topology2 visual graph editor, IPC4 `.tplg` compiler, and testbench studio (Python / GTK4).
 * `sof-ucm/` — GTK4 end-to-end audio pipeline visualizer and ALSA UCM2 editor (Python / GTK4, with `tests/`).
 * `sof-top/` — GTK4 live DSP resource, SRAM/DRAM memory, and task monitor plus `sof-top-cli` (Python / GTK4).
+* `sof-probes/` — Probes extraction stream parser (Rust, no crates and no unsafe code).
 * `sof-remote-server/` — C TCP telemetry and control daemon (`sof_remote_server`) and CLI (`sof-remote`) for Linux (ALSA) and Android (Bionic / `NO_ALSA` / TinyALSA / TinyCompress).
 * `sof-testbench/` — Multi-core LL/DP host DSP simulator (`sof-testbench4`), `sof-tb-ctl`, host runtime (`arch/host/`, `platform/library/`), and 5-tier test suite (`run_test_suite.sh`).
 * `sof-tplg-parser/` — ALSA topology (`.tplg`) IPC3/IPC4 parser library (`libsof_tplg_parser.a`).
@@ -32,6 +33,7 @@ This document outlines the rules AI agents must follow when checking out branche
 ### Codestyle and Linting
 * **C Code (`sof-remote-server/`, `sof-testbench/`, `sof-tplg-parser/`):** Use `clangd` and compiler warnings (`-Wall -Wextra`; `sof-testbench` and `sof-tplg-parser` build with `-Werror`) instead of `checkpatch`. Keep `sof-remote-server` compiling cleanly under both GCC and Clang, both Make and CMake, and both ALSA and `-DNO_ALSA` / Android NDK builds.
 * **Python Code (`sof-builder/`, `sof-ucm/`, `sof-top/`):** Must pass bytecode compilation (`make check`) and `ruff check --select E9,F63,F7,F82` with zero fatal syntax or undefined-name errors (including deferred type annotations).
+* **Rust Code (`sof-probes/`):** Must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `make check`.
 * **YAML, Shell, and Desktop Files:**
   * `.github/workflows/*.yml` and `west.yml` must start with `---` and pass `yamllint -f parsable -d '{extends: default, rules: {line-length: {max: 100}}}' --strict`.
   * Shell scripts (`*.sh`) must pass `bash -n`.
@@ -59,6 +61,9 @@ make check
 
 # Fatal Python lint (including extensionless CLI entrypoints)
 ruff check --select E9,F63,F7,F82 . sof-builder/sof-builder sof-ucm/sof-ucm sof-top/sof-top sof-top/sof-top-cli
+
+# Rust format, lint and tests
+(cd sof-probes && cargo fmt --check && cargo clippy --all-targets -- -D warnings && make check)
 
 # C remote server build (Make and CMake)
 make -C sof-remote-server all

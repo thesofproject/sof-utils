@@ -70,7 +70,7 @@ jobs:
           missing=0
           while IFS= read -r f; do
             case "$f" in
-              LICENSE|*.md|*.desktop|*.txt|.gitignore|\
+              LICENSE|*.md|*.desktop|*.txt|.gitignore|*/Cargo.lock|\
               debian/changelog|debian/control|debian/copyright|\
               sof-remote-server/sepolicy/*|sof-remote-server/Android.bp|\
               sof-remote-server/sof_remote_server.rc|\

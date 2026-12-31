@@ -5,6 +5,7 @@
 #   - sof-ucm           : GTK4 End-to-End Pipeline Visualizer & ALSA UCM2 Editor
 #   - sof-eq            : Speaker Response Measurement & ALSA UCM2 EQ Blob Generator
 #   - sof-top           : GTK4 Live DSP Resource, Memory (SRAM + DRAM) & Task Monitor
+#   - sof-probes        : Probes Extraction Stream Parser (Rust, skipped without cargo)
 #   - sof-remote-server : C TCP Telemetry & Control Daemon (sof_remote_server) + CLI (sof-remote)
 #   - sof-testbench     : Multi-Core LL/DP Host Simulator (sof-testbench4) + CLI (sof-tb-ctl)
 #   - sof-tplg-parser   : ALSA Topology (.tplg) IPC3/IPC4 Parser Library (libsof_tplg_parser.a)
@@ -23,6 +24,7 @@ DESTDIR      ?=
 
 INSTALL      ?= install
 PYTHON       ?= python3
+CARGO        ?= cargo
 CMAKE        ?= cmake
 CTEST        ?= ctest
 DPKG_DEB     ?= dpkg-deb
@@ -62,14 +64,14 @@ DEB_STAGE    := $(BUILD_DIR)/deb-stage/$(PACKAGE)_$(VERSION)-$(RELEASE)_$(DEB_AR
 DEB_FILE     := $(DIST_DIR)/$(PACKAGE)_$(VERSION)-$(RELEASE)_$(DEB_ARCH).deb
 RPM_TOPDIR   := $(abspath $(BUILD_DIR)/rpmbuild)
 
-.PHONY: all build remote-server builder ucm eq top testbench \
+.PHONY: all build remote-server builder ucm eq top probes testbench \
         android android-push \
         install uninstall check test ctest \
         deb rpm package packages clean distclean help
 
 all: build
 
-build: remote-server builder ucm eq top testbench
+build: remote-server builder ucm eq top probes testbench
 
 remote-server:
 	$(MAKE) -C sof-remote-server WORK_DIR="$(WORK_DIR)" all
@@ -91,6 +93,9 @@ eq:
 
 top:
 	$(MAKE) -C sof-top PYTHON="$(PYTHON)" all
+
+probes:
+	$(MAKE) -C sof-probes CARGO="$(CARGO)" all
 
 testbench:
 ifeq ($(WITH_TESTBENCH),1)
@@ -118,6 +123,7 @@ install: build
 	$(MAKE) -C sof-ucm DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" install
 	$(MAKE) -C sof-eq DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" install
 	$(MAKE) -C sof-top DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" install
+	$(MAKE) -C sof-probes DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" install
 	$(INSTALL) -d "$(DESTDIR)$(DOCDIR)"
 	$(INSTALL) -m 0644 README.md LICENSE "$(DESTDIR)$(DOCDIR)/"
 	@if [ -f "$(TB_BUILD_DIR)/sof-testbench4" ]; then \
@@ -145,6 +151,7 @@ uninstall:
 	$(MAKE) -C sof-ucm DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" uninstall
 	$(MAKE) -C sof-eq DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" uninstall
 	$(MAKE) -C sof-top DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" uninstall
+	$(MAKE) -C sof-probes DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" uninstall
 	rm -f "$(DESTDIR)$(BINDIR)/sof-testbench4" \
 	      "$(DESTDIR)$(BINDIR)/sof-testbench3" \
 	      "$(DESTDIR)$(BINDIR)/sof-tb-ctl" \
@@ -157,6 +164,7 @@ check:
 	$(MAKE) -C sof-ucm PYTHON="$(PYTHON)" check
 	$(MAKE) -C sof-eq PYTHON="$(PYTHON)" check
 	$(MAKE) -C sof-top PYTHON="$(PYTHON)" check
+	$(MAKE) -C sof-probes CARGO="$(CARGO)" check
 
 test: check
 
@@ -189,6 +197,7 @@ deb: build
 		echo "  * sof-ucm: GTK4 End-to-End Audio Pipeline Visualizer & ALSA UCM2 Editor"; \
 		echo "  * sof-eq: Speaker Response Measurement & ALSA UCM2 EQ Blob Generator"; \
 		echo "  * sof-top: GTK4 Live DSP Resource, Memory (SRAM + DRAM) & Task Monitor"; \
+		echo "  * sof-probes: Probes Extraction Stream Parser"; \
 		echo "  * sof_remote_server & sof-remote: TCP Telemetry & Control Daemon and CLI for DUTs"; \
 		echo "  * sof-testbench4 & sof-tb-ctl: Multi-core LL/DP Host DSP Simulator & Control CLI"; \
 		echo "  * sof-tplg-parser: ALSA Topology (.tplg) IPC3/IPC4 Parser Library"; \
@@ -216,6 +225,7 @@ rpm:
 		--exclude='/dist' \
 		--exclude='/.git' \
 		--exclude='/sof-testbench/build' \
+		--exclude='/sof-probes/target' \
 		--exclude='build-android-*' \
 		--exclude='__pycache__' \
 		--exclude='*.pyc' \
@@ -245,6 +255,7 @@ clean:
 	$(MAKE) -C sof-ucm clean
 	$(MAKE) -C sof-eq clean
 	$(MAKE) -C sof-top clean
+	$(MAKE) -C sof-probes clean
 	rm -rf "$(BUILD_DIR)"
 
 distclean: clean
@@ -252,10 +263,10 @@ distclean: clean
 
 help:
 	@echo "SOF Utilities (sof-utils) Build & Packaging Targets:"
-	@echo "  make [all|build]          - Build sof-remote-server, sof-builder, sof-top, and sof-testbench"
+	@echo "  make [all|build]          - Build sof-remote-server, sof-builder, sof-top, sof-probes, and sof-testbench"
 	@echo "  make install [DESTDIR=..] - Install all binaries, libraries, headers, desktop files, and docs"
 	@echo "  make uninstall            - Remove installed files"
-	@echo "  make check                - Verify Python syntax/bytecode compilation"
+	@echo "  make check                - Verify Python syntax/bytecode compilation and run the sof-probes tests"
 	@echo "  make ctest                - Run the 5-tier sof-testbench CTest suite"
 	@echo "  make deb                  - Build Debian package in dist/*.deb"
 	@echo "  make rpm                  - Build RPM package in dist/*.rpm"
