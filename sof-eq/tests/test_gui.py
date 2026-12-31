@@ -602,5 +602,160 @@ class TestGui(unittest.TestCase):
         self.assertEqual(self.win.mic_ch_spin.get_value_as_int(), 1)
 
 
+    def _drc_sweep(self, d):
+        w = self.win
+        w.page_stack.set_visible_child_name("drc")
+        w.dir_entry.set_text(d)
+        w.thd_sim_check.set_active(True)
+        w.thd_octave_check.set_active(True)
+        w.thd_lo_spin.set_value(-24)
+        w.thd_step_spin.set_value(6)
+        w.on_measure_thd()      # simulated, no confirmation
+        self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None))
+
+    def test_drc_page(self):
+        from sof_eq.plot import HeatmapSpec
+        w = self.win
+        self.assertFalse(w.drc_mode())
+        w.page_stack.set_visible_child_name("drc")
+        self.assertTrue(w.drc_mode())
+        self.assertEqual(w.design_btn.get_label(), "Propose DRC")
+        self.assertEqual(w.left_stack.get_visible_child_name(), "drc")
+        self.assertEqual(w.right_stack.get_visible_child_name(), "drc")
+        # Nothing to propose or export yet, no devices to measure
+        self.assertFalse(w.design_btn.get_sensitive())
+        self.assertFalse(w.export_btn.get_sensitive())
+        self.assertFalse(w.measure_btn.get_sensitive())
+        w.thd_sim_check.set_active(True)
+        self.assertTrue(w.measure_btn.get_sensitive())
+        w.page_stack.set_visible_child_name("eq")
+        self.assertEqual(w.design_btn.get_label(), "Design EQ")
+        self.assertTrue(w.design_btn.get_sensitive())
+        with tempfile.TemporaryDirectory() as d:
+            self._drc_sweep(d)
+            self.assertTrue(os.path.isfile(w.thd_entry.get_text()))
+            self.assertIsInstance(w.drc_plots["map"].spec, HeatmapSpec)
+            self.assertIsNotNone(w.drc_plots["output"].spec)
+            self.assertIsNotNone(w.drc_plots["curves"].spec)
+            buf = w.drc_summary_view.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            self.assertIn("EQ: none", text)
+            self.assertIn("Distortion limits", text)
+            self.assertIn("input: the programme signal", text)
+            self.assertTrue(w.export_btn.get_sensitive())
+            # The strict full scale sine input model
+            w.drc_input_dd.set_selected(1)
+            w.drc_maxred_spin.set_value(0)
+            w.on_propose()
+            self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None
+                                       and w.drc_prop.designs[0].input_model == "sine"))
+            buf = w.drc_summary_view.get_buffer()
+            self.assertIn("input: a full scale sine",
+                          buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False))
+            w.drc_input_dd.set_selected(0)
+            # Loading the written measurement proposes again
+            path = w.thd_entry.get_text()
+            w.drc_prop = None
+            w.load_thd(path)
+            self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None))
+            self.assertEqual(w.thd_id, os.path.basename(path)[4:-4])
+            # The default hardware volume control, light compression, a
+            # measurement without the volume control keeps the options
+            self.assertEqual(w.drc_volume_dd.get_selected(), 0)
+            self.assertEqual(w.drc_boost_spin.get_value(), 6.0)
+            self.assertEqual(w.drc_maxred_spin.get_value(), 0.0)
+            # A measurement of a software volume sets its defaults
+            from sof_eq import thd
+            res = thd.read_csv(path)
+            res.volume = "sw"
+            path_sw = thd.save_result(res, d, "sw")[0]
+            w.drc_prop = None
+            w.load_thd(path_sw)
+            self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None))
+            self.assertEqual(w.drc_volume_dd.get_selected(), 1)
+            self.assertEqual(w.drc_boost_spin.get_value(), 14.0)
+            self.assertEqual(w.drc_maxred_spin.get_value(), 24.0)
+            buf = w.drc_summary_view.get_buffer()
+            self.assertIn("Volume control: software, the PipeWire volume or a DSP gain before "
+                          "the DRC (from the measurement)",
+                          buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False))
+            w.drc_volume_dd.set_selected(0)
+            self.assertEqual(w.drc_boost_spin.get_value(), 6.0)
+
+    def test_drc_with_eq_and_export(self):
+        import tarfile
+        from sof_eq.target import Target
+        w = self.win
+        w.vendor_entry.set_text("ACME")
+        w.product_entry.set_text("LAPTOP-1")
+        w.on_design()
+        self.assertTrue(self._wait(lambda: not w.busy and w.design is not None))
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out, \
+                mock.patch.object(Target, "read_file_if_exists", return_value=""):
+            self._drc_sweep(d)
+            buf = w.drc_summary_view.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            self.assertIn("EQ: EQ design", text)
+            # The speaker response of the EQ design is known
+            self.assertIn(f"loudness through the speaker loss {-w.design.loudness_db:.1f} dB",
+                          text)
+            # The EQ tarball first, the DRC tarball is merged with it
+            w._export_to(out, "ACME", "LAPTOP-1", "speaker")
+            self.assertTrue(self._wait(lambda: not w.busy))
+            w._export_drc_to(out, "ACME", "LAPTOP-1", "speaker")
+            self.assertTrue(self._wait(lambda: not w.busy))
+            drc_tar = os.path.join(out, "speaker_acme_laptop_1_drc_ucm2.tar.gz")
+            with tarfile.open(drc_tar) as tar:
+                names = tar.getnames()
+                conf = tar.extractfile("product_configs/ACME/LAPTOP-1.conf").read().decode()
+            self.assertIn("ipc4/drc/speaker_acme_laptop_1_drc.bin", names)
+            self.assertIn("ipc4/eq_iir/speaker_acme_laptop_1_iir.bin", names)
+            self.assertIn("# sof-eq speaker EQ begin", conf)
+            self.assertIn("# sof-eq speaker DRC begin", conf)
+            self.assertTrue(any(n.startswith("drc-") for n in
+                                os.listdir(os.path.join(out, "plots"))))
+            # The DRC design data repeats the design: the fields and the EQ
+            self.assertIn("product_configs/ACME/LAPTOP-1-speaker-drc.csv", names)
+            from sof_eq import drc_blob
+            with tarfile.open(drc_tar) as tar:
+                data = tar.extractfile("product_configs/ACME/LAPTOP-1-speaker-drc.csv").read()
+                blobs = [tar.extractfile(f"ipc4/{k}/speaker_acme_laptop_1_{n}.bin").read()
+                         for k, n in (("drc", "drc"), ("multiband_drc", "mbdrc"))]
+            fn = os.path.join(d, "LAPTOP-1-speaker-drc.csv")
+            with open(fn, "wb") as fh:
+                fh.write(data)
+            margin = w.drc_margin_spin.get_value()
+            w.drc_margin_spin.set_value(margin + 2)
+            w.drc_notch_check.set_active(not w.drc_notch_check.get_active())
+            notch = w.drc_prop.opt.notch
+            w.drc_prop = None
+            w.load_thd(fn)
+            self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None))
+            self.assertEqual(w.drc_margin_spin.get_value(), margin)
+            self.assertEqual(w.drc_notch_check.get_active(), notch)
+            buf = w.drc_summary_view.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            self.assertIn("EQ: the response in LAPTOP-1-speaker-drc.csv", text)
+            self.assertEqual([drc_blob.design_blob(x) for x in
+                              drc_blob.output_designs(w.drc_prop)], blobs)
+            # A new EQ design replaces the EQ of the design data
+            w.page_stack.set_visible_child_name("eq")
+            w.on_design()
+            self.assertTrue(self._wait(lambda: not w.busy and w.design is not None
+                                       and w._drc_stored_design != id(w.design)))
+            w.page_stack.set_visible_child_name("drc")
+            w.drc_prop = None
+            w.on_propose()
+            self.assertTrue(self._wait(lambda: not w.busy and w.drc_prop is not None))
+            buf = w.drc_summary_view.get_buffer()
+            self.assertIn("EQ: EQ design",
+                          buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False))
+            # Changed options are not exported with the old proposal
+            w.drc_margin_spin.set_value(w.drc_margin_spin.get_value() + 1)
+            os.remove(drc_tar)
+            w.on_export_drc()
+            self.assertFalse(os.path.exists(drc_tar))
+
+
 if __name__ == "__main__":
     unittest.main()
